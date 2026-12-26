@@ -486,6 +486,83 @@ fn assert_brave_requests(requests: &mpsc::Receiver<String>, expected: &[(&str, &
 }
 
 #[tokio::test]
+async fn an_interrupted_inference_can_continue_to_a_new_search_after_offline_startup() {
+    let temp = TempDir::new().unwrap();
+    let dir = temp.path();
+    fs::write(
+        dir.join("interrupted.md"),
+        "---\nname: interrupted\ndescription: Continue after interruption\nrunvil: 0\nuses: [web]\n---\n\n\
+         ## Run\n\n```lua\nlocal answer = models.infer('one')\n\
+         return answer .. ':' .. json.decode(tools.call('web/search', {query = 'next'})).query\n```\n",
+    ).unwrap();
+    let (tx, pending) = mpsc::channel();
+    let stalled = MockHttpServer::start(move |mut stream| {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        if read_http_request(&mut stream).is_some() {
+            tx.send(()).unwrap();
+            let _ = stream.read_exact(&mut [0]);
+        }
+    });
+    let args = [
+        "--journal",
+        "resume.db",
+        "--no-user-plugins",
+        "--no-system-plugins",
+    ];
+    let mut parent = isolated_bin(dir)
+        .current_dir(dir)
+        .env("OPENAI_BASE_URL", format!("http://{}/v1", stalled.addr()))
+        .args(["run", "interrupted.md", "--model", "openai/original"])
+        .args(args)
+        .spawn()
+        .unwrap();
+    // Interrupt only this test's CLI after it durably recorded the request.
+    let received = pending.recv_timeout(Duration::from_secs(15));
+    let _ = parent.kill();
+    parent.wait().unwrap();
+    received.unwrap();
+    stalled.stop();
+    {
+        let journal = Journal::open_existing(&dir.join("resume.db"))
+            .await
+            .unwrap()
+            .unwrap();
+        let (id, _) = journal.unfinished().await.unwrap().unwrap();
+        journal.abandon(id, "interrupted").await.unwrap();
+    }
+    let model = MockOpenAi::start();
+    let (tx, searches) = mpsc::channel();
+    let brave = brave_recorder(tx);
+    let replay = |id: &str| {
+        model
+            .command(dir)
+            .current_dir(dir)
+            .env(
+                "BRAVE_SEARCH_BASE_URL",
+                format!("http://{}/{BRAVE_PATH}", brave.addr()),
+            )
+            .env("BRAVE_API_KEY", ROTATED_KEY)
+            .args(["replay", id, "--model", "openai/mock-model"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let child = replay("1");
+    assert_brave_redacted(&String::from_utf8_lossy(&child.stderr));
+    assert!(child.status.success(), "{child:?}");
+    assert_eq!(child.stdout, b"llm-1:one:next\n");
+    assert_eq!(model.chat_count(), 1);
+    assert_brave_requests(&searches, &[("next", ROTATED_KEY)]);
+    let copy = replay("2");
+    assert!(copy.status.success(), "{copy:?}");
+    assert_eq!(copy.stdout, child.stdout);
+    assert_eq!(model.chat_count(), 1);
+    assert_brave_requests(&searches, &[]);
+}
+
+#[tokio::test]
 async fn direct_brave_replay_defers_credentials_and_uses_runtime_rate() {
     let temp = TempDir::new().unwrap();
     let dir = temp.path();

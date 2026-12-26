@@ -1218,7 +1218,16 @@ async fn build_run_setup(
         )
     })?;
 
-    let resources = if env.hooks.runtime.application.is_some() {
+    // Playback can start without credentials, then retry an unanswered
+    // inference and reach a new search. Only a live startup supplied Web
+    // with its resource. Otherwise let the Driver provide it on first use.
+    let resources = if env
+        .hooks
+        .runtime
+        .application
+        .as_ref()
+        .is_some_and(|app| app.live)
+    {
         Ok(runvil::harness::HostResources::new())
     } else {
         routing.resources()
