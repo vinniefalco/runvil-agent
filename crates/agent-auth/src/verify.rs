@@ -232,28 +232,22 @@ fn outcome_from_models_result(
                 list.len()
             ),
         },
-        Err(err)
-            if err.code == ErrorCode::Unavailable
-                && err.message.contains("did not accept the credentials") =>
-        {
-            let code = if err.message.contains("status 403") {
-                403
+        Err(err) => {
+            if let Some(code) = err.provider_rejection_status() {
+                VerifyOutcome::InvalidCredentials {
+                    http_status: code,
+                    message: format!("{display_name} rejected the API key (HTTP {code})"),
+                }
+            } else if matches!(err.code, ErrorCode::RateLimited | ErrorCode::QuotaExhausted) {
+                VerifyOutcome::ValidRateLimited {
+                    message: format!("{display_name} accepted the API key (HTTP 429 rate-limited)"),
+                }
             } else {
-                401
-            };
-            VerifyOutcome::InvalidCredentials {
-                http_status: code,
-                message: format!("{display_name} rejected the API key (HTTP {code})"),
+                VerifyOutcome::Unreachable {
+                    message: format!("could not verify {display_name}: {}", err.message),
+                }
             }
         }
-        Err(err) if matches!(err.code, ErrorCode::RateLimited | ErrorCode::QuotaExhausted) => {
-            VerifyOutcome::ValidRateLimited {
-                message: format!("{display_name} accepted the API key (HTTP 429 rate-limited)"),
-            }
-        }
-        Err(err) => VerifyOutcome::Unreachable {
-            message: format!("could not verify {display_name}: {}", err.message),
-        },
     }
 }
 
@@ -335,7 +329,43 @@ async fn probe_special_http(
 
 #[cfg(test)]
 mod tests {
+    use super::{VerifyOutcome, outcome_from_models_result};
     use crate::{CredentialStore, find_provider};
+    use runvil_types::{Error, ErrorCode, ErrorFact};
+    use serde_json::json;
+
+    #[test]
+    fn outcome_uses_numeric_provider_rejection_status_regardless_of_message() {
+        for status in [401_u16, 403_u16] {
+            let mut err = Error::new(ErrorCode::Unavailable, "rewritten wording", "rewritten");
+            err.facts
+                .insert(ErrorFact::Reason, json!("provider_rejected_key"));
+            err.facts.insert(ErrorFact::HttpStatus, json!(status));
+            assert_eq!(
+                outcome_from_models_result("Example", Err(err)),
+                VerifyOutcome::InvalidCredentials {
+                    http_status: status,
+                    message: format!("Example rejected the API key (HTTP {status})"),
+                }
+            );
+        }
+
+        let rate_limited = Error::new(ErrorCode::RateLimited, "busy", "busy");
+        assert!(matches!(
+            outcome_from_models_result("Example", Err(rate_limited)),
+            VerifyOutcome::ValidRateLimited { .. }
+        ));
+
+        let plain_unavailable = Error::new(
+            ErrorCode::Unavailable,
+            "did not accept the credentials (status 403)",
+            "did not accept the credentials (status 403)",
+        );
+        assert!(matches!(
+            outcome_from_models_result("Example", Err(plain_unavailable)),
+            VerifyOutcome::Unreachable { .. }
+        ));
+    }
 
     #[test]
     fn keyless_discovery_requires_an_explicit_loopback_url() {
