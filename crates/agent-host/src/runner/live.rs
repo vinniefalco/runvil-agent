@@ -120,7 +120,23 @@ impl SharedRuntime {
             };
             options
                 .resolve_credentials(&store, policy.no_keyring)
-                .map_err(|err| with_fact(err, ErrorFact::Reason, "credential_store"))?;
+                .map_err(|err| {
+                    if err
+                        .facts
+                        .get(&ErrorFact::Reason)
+                        .and_then(serde_json::Value::as_str)
+                        == Some("brave_base_url")
+                        || err
+                            .facts
+                            .get(&ErrorFact::Reason)
+                            .and_then(serde_json::Value::as_str)
+                            == Some("brave_auth")
+                    {
+                        err
+                    } else {
+                        with_fact(err, ErrorFact::Reason, "credential_store")
+                    }
+                })?;
             options.add_secrets(&mut redactor);
             Ok(options)
         })

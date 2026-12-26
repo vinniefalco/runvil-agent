@@ -262,3 +262,115 @@ async fn pinned_replay_validates_search_rps_without_credentials() {
         assert_eq!(activation["search_rps"], expected);
     }
 }
+
+#[test]
+fn resolve_credentials_with_preserves_brave_intent_precedence_and_single_snapshot() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingBackend {
+        inner: runvil_keys::KeyStore,
+        reads: AtomicUsize,
+    }
+    impl runvil_keys::KeyBackend for CountingBackend {
+        fn get_bytes(&self, account: &str) -> Result<Option<Vec<u8>>, Error> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            let _ = (self.inner.storage_kind(), account);
+            Ok(None)
+        }
+        fn set_bytes(&self, _account: &str, _bytes: &[u8]) -> Result<(), Error> {
+            Ok(())
+        }
+        fn remove(&self, _account: &str) -> Result<bool, Error> {
+            Ok(false)
+        }
+    }
+
+    let store = runvil_keys::KeyStore::in_memory();
+    store.set("brave", "saved-brave").unwrap();
+    store
+        .set_base_url("brave", Some("https://saved.invalid/res/v1"))
+        .unwrap();
+
+    // Invalid URL + saved key fails locally as brave_base_url.
+    let mut saved_bad = ModelOptions::default();
+    let err = saved_bad
+        .resolve_credentials_with(&store, false, |name| match name {
+            "BRAVE_SEARCH_BASE_URL" => Some("ftp://bad.test".into()),
+            _ => None,
+        })
+        .unwrap_err();
+    assert_eq!(err.facts[&ErrorFact::Reason], "brave_base_url");
+
+    // Invalid URL + env key fails locally even in environment-only mode.
+    let counting = Arc::new(CountingBackend {
+        inner: runvil_keys::KeyStore::in_memory(),
+        reads: AtomicUsize::new(0),
+    });
+    let counting_store = runvil_keys::KeyStore::with_backend(counting.clone());
+    let mut env_bad = ModelOptions::default();
+    let err = env_bad
+        .resolve_credentials_with(&counting_store, true, |name| match name {
+            "BRAVE_SEARCH_BASE_URL" => Some("ftp://bad.test".into()),
+            "BRAVE_API_KEY" => Some("env-key".into()),
+            _ => None,
+        })
+        .unwrap_err();
+    assert_eq!(err.facts[&ErrorFact::Reason], "brave_base_url");
+    assert_eq!(counting.reads.load(Ordering::Relaxed), 0);
+
+    // Invalid URL + no key leaves unrelated model runs working.
+    let mut unset_bad = ModelOptions::default();
+    unset_bad
+        .resolve_credentials_with(&counting_store, false, |name| match name {
+            "BRAVE_SEARCH_BASE_URL" => Some("ftp://bad.test".into()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(unset_bad.brave_key.is_none());
+    assert!(unset_bad.stored_brave_url.is_none());
+
+    // Explicit key beats malformed shadowed env key, and caller URL beats saved URL.
+    let mut explicit = ModelOptions {
+        brave_key: Some("explicit-key".into()),
+        stored_brave_url: Some("https://caller.invalid/res/v1".into()),
+        ..Default::default()
+    };
+    explicit
+        .resolve_credentials_with(&store, false, |name| match name {
+            "BRAVE_API_KEY" => Some("bad\nshadowed".into()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(explicit.brave_key.as_deref(), Some("explicit-key"));
+    assert_eq!(
+        explicit.stored_brave_url.as_deref(),
+        Some("https://caller.invalid/res/v1")
+    );
+
+    // Env URL beats caller URL and snapshot ignores later env changes.
+    let mut env_wins = ModelOptions {
+        stored_brave_url: Some("https://caller.invalid/res/v1".into()),
+        ..Default::default()
+    };
+    env_wins
+        .resolve_credentials_with(&store, false, |name| match name {
+            "BRAVE_SEARCH_BASE_URL" => Some("https://env.invalid/res/v1/".into()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(env_wins.brave_key.as_deref(), Some("saved-brave"));
+    assert_eq!(
+        env_wins.stored_brave_url.as_deref(),
+        Some("https://env.invalid/res/v1")
+    );
+
+    // Empty explicit key fails immediately as brave_auth.
+    let mut empty = ModelOptions {
+        brave_key: Some(String::new()),
+        ..Default::default()
+    };
+    let err = empty
+        .resolve_credentials_with(&store, false, |_| None)
+        .unwrap_err();
+    assert_eq!(err.facts[&ErrorFact::Reason], "brave_auth");
+}

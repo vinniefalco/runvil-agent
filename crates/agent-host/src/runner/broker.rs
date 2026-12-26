@@ -466,6 +466,12 @@ fn env_rps_error(message: String) -> Error {
     Error::setup("env_search_rps", message).with_prose(ErrorCode::InvalidValue.prose())
 }
 
+pub(super) fn brave_base_url_error(mut err: Error) -> Error {
+    err.message = format!("invalid BRAVE_SEARCH_BASE_URL: {}", err.message);
+    let err = with_fact(err, ErrorFact::Name, DEFAULT_BRAVE_BASE_URL);
+    with_fact(err, ErrorFact::Reason, "brave_base_url")
+}
+
 pub(super) fn direct_search(
     options: &ModelOptions,
     search_rps: Option<f64>,
@@ -479,11 +485,9 @@ pub(super) fn direct_search(
     redactor.add_secret(secret.expose_secret());
     let mut resource = WebSearchResource::brave(secret);
     if let Some(base_url) = options.stored_brave_url.as_deref() {
-        resource = resource.with_base_url(base_url).map_err(|mut err| {
-            err.message = format!("invalid BRAVE_SEARCH_BASE_URL: {}", err.message);
-            let err = with_fact(err, ErrorFact::Name, DEFAULT_BRAVE_BASE_URL);
-            with_fact(err, ErrorFact::Reason, "brave_base_url")
-        })?;
+        resource = resource
+            .with_base_url(base_url)
+            .map_err(brave_base_url_error)?;
     }
     apply_max_rps(resource, search_rps).map(Some)
 }

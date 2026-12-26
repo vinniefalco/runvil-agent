@@ -114,14 +114,36 @@ impl ModelOptions {
         store: &runvil_keys::KeyStore,
         no_keyring: bool,
     ) -> Result<(), Error> {
+        self.resolve_credentials_with(store, no_keyring, broker::non_empty_env)
+    }
+
+    fn resolve_credentials_with(
+        &mut self,
+        store: &runvil_keys::KeyStore,
+        no_keyring: bool,
+        read_env: impl Fn(&str) -> Option<String>,
+    ) -> Result<(), Error> {
         if self.offline {
             return Ok(());
         }
-        let resolved = if no_keyring {
-            store.resolver().environment_only().resolve()?
-        } else {
-            store.resolve()?
+        let explicit_key = self.brave_key.clone();
+        if explicit_key.as_deref() == Some("") {
+            let err = runvil_types::SecretString::new("")
+                .map_err(|err| with_fact(err, ErrorFact::Reason, "brave_auth"));
+            err?;
+        }
+        let caller_url = self.stored_brave_url.clone();
+        let resolved_env = |name: &str| match name {
+            "BRAVE_API_KEY" if explicit_key.is_some() => explicit_key.clone(),
+            "BRAVE_SEARCH_BASE_URL" => read_env(name).or_else(|| caller_url.clone()),
+            _ => read_env(name),
         };
+        let lookup = if no_keyring {
+            store.resolver().environment_only()
+        } else {
+            store.resolver()
+        };
+        let resolved = lookup.with_environment(resolved_env).resolve()?;
         self.hub = resolved
             .huggingface
             .as_ref()
@@ -129,27 +151,29 @@ impl ModelOptions {
         self.endpoints.clone_from(&resolved.endpoints);
         self.invalid_endpoint_urls
             .clone_from(&resolved.invalid_endpoint_urls);
-        self.capture_brave_env(broker::non_empty_env);
+        if let Some(error) = resolved.endpoint_error("brave") {
+            if explicit_key.is_some() || resolved.brave_key_configured() {
+                return Err(broker::brave_base_url_error(error.clone()));
+            }
+            self.brave_key = None;
+            self.stored_brave_url = None;
+        } else if let Some(brave) = resolved.brave() {
+            if explicit_key.is_none() {
+                self.brave_key = brave.key.as_ref().map(|s| s.expose_secret().to_owned());
+            }
+            if self.brave_key.is_some() {
+                self.stored_brave_url = Some(brave.base_url.url().to_owned());
+            }
+        }
         if no_keyring {
             return Ok(());
         }
-        let explicit = self.model.is_some() || broker::non_empty_env("RUNVIL_MODEL").is_some();
+        let explicit = self.model.is_some() || read_env("RUNVIL_MODEL").is_some();
         for (role, target) in &resolved.role_models {
             if role != "default" || !explicit {
                 self.stored_role_models
                     .entry(role.clone())
                     .or_insert_with(|| target.clone());
-            }
-        }
-        if let Some(brave) = resolved.brave() {
-            if let Some(key) = &brave.key {
-                self.brave_key = self
-                    .brave_key
-                    .take()
-                    .or_else(|| Some(key.expose_secret().to_owned()));
-            }
-            if self.stored_brave_url.is_none() && self.brave_key.is_some() {
-                self.stored_brave_url = Some(brave.base_url.url().to_owned());
             }
         }
         Ok(())
