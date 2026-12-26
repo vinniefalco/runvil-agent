@@ -452,6 +452,49 @@ function localDraftIssues(draft, existingNames, isCreate) {
   return { errors, warnings };
 }
 
+function sameStringList(a, b) {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function sameSavedKeys(rows, savedKeys) {
+  const nextKeys = rows.map((r) => r.key.trim()).filter((k) => k.length > 0).sort();
+  const prevKeys = [...(savedKeys ?? [])].sort();
+  return sameStringList(nextKeys, prevKeys);
+}
+
+function isDraftDirty(server, draft) {
+  const spec = server.spec;
+  if (Boolean(draft.enabled) !== Boolean(spec.enabled)) return true;
+  if (draft.transport !== spec.transport) return true;
+  if (draft.rows.some((r) => r.key.trim().length > 0 && r.value.trim().length > 0)) {
+    return true;
+  }
+  if (draft.transport === 'remote') {
+    if (draft.url.trim() !== (spec.url ?? '')) return true;
+    return !sameSavedKeys(draft.rows, spec.header_keys);
+  }
+  if (draft.command.trim() !== (spec.command ?? '')) return true;
+  if (!sameStringList(splitArgsLines(draft.argsText), spec.args ?? [])) return true;
+  if ((draft.cwd.trim() || null) !== (spec.cwd ?? null)) return true;
+  return !sameSavedKeys(draft.rows, spec.env_keys);
+}
+
+function isProbeRelevantChange(server, draft) {
+  const spec = server.spec;
+  if (Boolean(draft.enabled) !== Boolean(spec.enabled)) return true;
+  if (draft.transport !== spec.transport) return true;
+  if (draft.transport !== 'remote') return false;
+  if (draft.url.trim() !== (spec.url ?? '')) return true;
+  if (draft.rows.some((r) => r.key.trim().length > 0 && r.value.trim().length > 0)) {
+    return true;
+  }
+  return !sameSavedKeys(draft.rows, spec.header_keys);
+}
+
 function canTestDraft(draft, isCreate) {
   if (draft.transport !== 'remote') return false;
   if (!draft.url.trim()) return false;
@@ -483,7 +526,7 @@ function statusDescriptor(server, probe) {
     };
   }
   if (server.target_error) {
-    return { led: 'led led--amber', chip: 'chip chip--warn', label: 'Warning', text: server.target_error };
+    return { led: 'led led--red', chip: 'chip chip--bad', label: 'Error', text: server.target_error };
   }
   if ((server.warnings ?? []).length > 0) {
     return { led: 'led led--amber', chip: 'chip chip--warn', label: 'Warning', text: server.warnings.join(' ') };
@@ -576,7 +619,7 @@ function buildEditorFields({ draft, isCreate, existingNames, onMutate, onClearPr
       const urlId = uid('mcp-url');
       const urlLbl = el('label', '', 'Endpoint URL');
       urlLbl.htmlFor = urlId;
-      const urlInp = el('input', 'url-input');
+      const urlInp = el('input', 'url-input mcp-url-input');
       urlInp.id = urlId;
       urlInp.type = 'url';
       urlInp.style.width = '100%';
@@ -848,7 +891,7 @@ export function createMcpController(ctx) {
     area.rows = 3;
     area.spellcheck = false;
     area.autocomplete = 'off';
-    area.placeholder = '"wg21-papers": { "url": "https://example.test/mcp", "headers": { "Authorization": "Bearer ..." } }';
+    area.placeholder = '"my-server": { "url": "https://example.test/mcp", "headers": { "Authorization": "Bearer ..." } }';
     const pasteFb = el('div', 'mcp-feedback mcp-feedback--err');
     pasteFb.hidden = true;
     const fillBtn = el('button', 'button button-outline', 'Fill fields');
@@ -1040,7 +1083,7 @@ export function createMcpController(ctx) {
     area.rows = 3;
     area.spellcheck = false;
     area.autocomplete = 'off';
-    area.placeholder = '"wg21-papers": { "url": "https://example.test/mcp", "headers": { "Authorization": "Bearer ..." } },';
+    area.placeholder = '"my-server": { "url": "https://example.test/mcp", "headers": { "Authorization": "Bearer ..." } },';
     area.value = pasteText;
     area.setAttribute('aria-label', 'Paste MCP server JSON');
     area.addEventListener('input', () => {
@@ -1275,7 +1318,7 @@ export function createMcpController(ctx) {
       'mcp-note',
       'Saved MCP servers apply on the next CLI launch or daemon restart. Disabled entries keep their settings and secrets. Automatic ~/.runvil/mcp.json loading is disabled; point RUNVIL_MCP_CONFIG at an existing file to keep using it.',
     );
-    root.append(note, buildPasteCard(state));
+    root.append(note);
 
     const query = (state.query ?? '').toLowerCase();
     const items = state.mcpServers.filter((srv) => {
@@ -1295,18 +1338,20 @@ export function createMcpController(ctx) {
 
     if (items.length === 0) {
       const empty = el('div', 'glass-card empty-state');
+      empty.style.marginBottom = 'var(--space-4)';
       empty.textContent = state.mcpServers.length === 0
-        ? 'No outbound MCP servers configured yet. Click "+ Add MCP Server" or browse the MCP Registry tab.'
+        ? 'No outbound MCP servers configured yet. Click "+ Add MCP Server", browse the MCP Registry tab, or paste JSON below.'
         : 'No MCP servers match your filter.';
       root.append(empty);
-      return;
+    } else {
+      const card = el('div', 'glass-card');
+      card.style.marginBottom = 'var(--space-4)';
+      for (const server of items) {
+        card.append(renderServerRow(server));
+      }
+      root.append(card);
     }
-
-    const card = el('div', 'glass-card');
-    for (const server of items) {
-      card.append(renderServerRow(server));
-    }
-    root.append(card);
+    root.append(buildPasteCard(state));
   }
 
   function renderServerRow(server) {
@@ -1353,7 +1398,8 @@ export function createMcpController(ctx) {
 
     if (!isOpen) {
       if (probe || server.saved_for_other_target || server.target_error || (server.warnings ?? []).length > 0) {
-        const isErr = probe && probe.status !== 'valid' && probe.status !== 'valid_rate_limited';
+        const isErr = (probe && probe.status !== 'valid' && probe.status !== 'valid_rate_limited')
+          || (!probe && Boolean(server.target_error));
         const msg = el('div', `probe-msg ${isErr ? 'probe-msg--err' : 'probe-msg--warn'}`);
         msg.style.margin = '0 16px 10px 40px';
         msg.textContent = desc.text;
@@ -1427,12 +1473,14 @@ export function createMcpController(ctx) {
 
     const testBtn = el('button', 'button button-secondary', 'Test');
     testBtn.type = 'button';
-    const saveBtn = el('button', 'button button-primary', isBusy ? 'Saving...' : 'Save');
+    const saveBtn = el('button', 'button button-save-idle', isBusy ? 'Saving...' : 'Save');
     saveBtn.type = 'button';
 
     const syncButtons = (validation) => {
       const hasErrors = validation.errors.length > 0;
-      saveBtn.disabled = isBusy || hasErrors;
+      const dirty = isDraftDirty(server, draft);
+      saveBtn.disabled = isBusy || hasErrors || !dirty;
+      saveBtn.className = `button ${dirty && !hasErrors ? 'button-primary' : 'button-save-idle'}`;
       testBtn.hidden = draft.transport !== 'remote';
       testBtn.disabled = isBusy || hasErrors || !canTestDraft(draft, false);
     };
@@ -1473,6 +1521,7 @@ export function createMcpController(ctx) {
 
     saveBtn.addEventListener('click', () => {
       const payload = toPayload(draft, false);
+      const clearProbe = isProbeRelevantChange(server, draft);
       ctx.trackSave(`mcp:edit:${server.name}`, async () => {
         busy.add(server.name);
         saveBtn.disabled = true;
@@ -1482,7 +1531,10 @@ export function createMcpController(ctx) {
             body: JSON.stringify(payload),
           });
           drafts.delete(server.name);
-          probes.delete(server.name);
+          if (clearProbe) {
+            probes.delete(server.name);
+            probeSeq.set(server.name, (probeSeq.get(server.name) ?? 0) + 1);
+          }
           await ctx.refreshStatus();
           ctx.showToast(`Updated MCP server "${server.name}".`, 'success');
         } finally {
@@ -1495,6 +1547,21 @@ export function createMcpController(ctx) {
     right.append(testBtn, saveBtn);
     footer.append(left, right);
     drawer.append(editor.element, footer);
+    if (server.spec.enabled && server.saved_for_other_target) {
+      const sMsg = el('div', 'probe-msg probe-msg--warn', 'Stored credentials are bound to a different target and are withheld.');
+      sMsg.style.marginLeft = '0';
+      drawer.append(sMsg);
+    }
+    if (server.spec.enabled && server.target_error) {
+      const eMsg = el('div', 'probe-msg probe-msg--err', server.target_error);
+      eMsg.style.marginLeft = '0';
+      drawer.append(eMsg);
+    }
+    if (server.spec.enabled && (server.warnings ?? []).length > 0) {
+      const wMsg = el('div', 'probe-msg probe-msg--warn', server.warnings.join(' '));
+      wMsg.style.marginLeft = '0';
+      drawer.append(wMsg);
+    }
     if (probe) {
       const ok = probe.status === 'valid' || probe.status === 'valid_rate_limited';
       const pMsg = el('div', `probe-msg ${ok ? 'probe-msg--warn' : 'probe-msg--err'}`);

@@ -643,6 +643,31 @@ html, body {
   transition: border-color var(--duration-normal) ease;
 }
 .url-input { flex: 1; min-width: 240px; }
+.field-group .url-input { flex: 0 0 auto; height: var(--height-base); }
+.field-group .mcp-url-input { height: 34px; font-size: var(--font-size-sm); }
+.role-row { padding: 14px 18px; }
+.role-row .url-input { height: var(--height-base); }
+.model-group { padding: 14px 18px; }
+.model-table {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 4px 20px;
+  margin: 12px 0 0 19px;
+}
+.model-cell {
+  font-family: var(--code-font);
+  font-size: var(--font-size-xs);
+  color: var(--cursor-text-secondary);
+  padding: 3px 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.model-empty {
+  margin: 12px 0 0 19px;
+  color: var(--cursor-text-tertiary);
+  font-size: var(--font-size-xs);
+}
 .plain-input { width: 100%; font-family: var(--font-prose); font-size: var(--font-size-sm); }
 .select-input { width: 100%; font-family: var(--font-prose); font-size: var(--font-size-sm); background: var(--cursor-chrome); }
 .url-input:focus, .plain-input:focus, .select-input:focus {
@@ -1947,7 +1972,7 @@ html, body {
 
     for (const spec of ROLE_SPECS) {
       const row = document.createElement('div');
-      row.className = 'provider-row';
+      row.className = 'provider-row role-row';
       const currentVal = state.roleDrafts[spec.id] || '';
       const activeLed = currentVal ? 'led led--green' : 'led';
 
@@ -2023,16 +2048,51 @@ html, body {
         const card = document.createElement('div');
         card.className = 'glass-card';
         card.style.marginBottom = '14px';
-        const head = document.createElement('div');
-        head.className = 'provider-row';
+        const group = document.createElement('div');
+        group.className = 'model-group';
+        const top = document.createElement('div');
+        top.className = 'row-top';
+        const ident = document.createElement('div');
+        ident.className = 'row-identity';
+        const led = document.createElement('span');
+        led.className = prov.error ? 'led led--red' : 'led led--green';
+        const title = document.createElement('span');
+        title.className = 'prov-title';
+        title.textContent = prov.display_name;
+        ident.append(led, title);
+        top.appendChild(ident);
         if (prov.error) {
-          head.innerHTML = `<div class="row-top"><div class="row-identity"><span class="led led--red"></span><span class="prov-title">${escapeHtml(prov.display_name)}</span></div><span class="chip chip--bad">${escapeHtml(prov.error)}</span></div>`;
+          const errChip = document.createElement('span');
+          errChip.className = 'chip chip--bad';
+          errChip.textContent = prov.error;
+          top.appendChild(errChip);
+          group.appendChild(top);
         } else {
           const modelsList = (prov.models || []).filter(m => !state.query || m.slug.toLowerCase().includes(state.query.toLowerCase()));
-          const pills = modelsList.map(m => `<code style="display:inline-block;margin:3px 4px 3px 0;padding:2px 7px;border-radius:4px;background:var(--cursor-bg-tertiary);font-family:var(--code-font);font-size:11px;">${escapeHtml(m.slug)}</code>`).join('');
-          head.innerHTML = `<div class="row-top"><div class="row-identity"><span class="led led--green"></span><span class="prov-title">${escapeHtml(prov.display_name)}</span></div><span class="chip chip--ok">${modelsList.length} models</span></div><div style="margin:10px 0 0 19px;">${pills || '<span style="color:var(--cursor-text-tertiary);font-size:12px;">No models matched filter.</span>'}</div>`;
+          const countChip = document.createElement('span');
+          countChip.className = 'chip chip--ok';
+          countChip.textContent = `${modelsList.length} models`;
+          top.appendChild(countChip);
+          group.appendChild(top);
+          if (modelsList.length === 0) {
+            const none = document.createElement('div');
+            none.className = 'model-empty';
+            none.textContent = 'No models matched filter.';
+            group.appendChild(none);
+          } else {
+            const table = document.createElement('div');
+            table.className = 'model-table';
+            for (const m of modelsList) {
+              const cell = document.createElement('div');
+              cell.className = 'model-cell';
+              cell.textContent = m.slug;
+              cell.title = m.slug;
+              table.appendChild(cell);
+            }
+            group.appendChild(table);
+          }
         }
-        card.appendChild(head);
+        card.appendChild(group);
         catSec.appendChild(card);
       }
     }

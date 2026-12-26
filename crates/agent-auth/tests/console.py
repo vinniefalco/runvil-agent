@@ -378,6 +378,31 @@ class ConsoleTest(unittest.TestCase):
         lt_row.locator(".mcp-summary").click()
         expect(lt_row.locator(".row-drawer")).to_have_count(0)
 
+        # 4c. Placeholder omits wg21-papers, Paste JSON sits below the list, and clean Save stays disabled.
+        self.assertNotIn("wg21-papers", paste.get_attribute("placeholder") or "")
+        list_box = wg_row.bounding_box()
+        paste_box = paste.bounding_box()
+        self.assertIsNotNone(list_box)
+        self.assertIsNotNone(paste_box)
+        self.assertGreater(paste_box["y"], list_box["y"])
+        wg_row.locator(".mcp-summary").click()
+        expect(wg_row.get_by_role("button", name="Save", exact=True)).to_be_disabled()
+        expect(wg_row.get_by_role("button", name="Save", exact=True)).to_have_class("button button-save-idle")
+        url_box = wg_row.locator('input[type="url"]').bounding_box()
+        self.assertIsNotNone(url_box)
+        self.assertGreaterEqual(url_box["height"], 32)
+        wg_row.locator(".mcp-summary").click()
+
+        # 4d. target_error renders red and stays visible inside the expanded drawer.
+        self.mcp_servers[1]["target_error"] = "MCP command was not found on PATH"
+        self.page.reload()
+        self.page.locator('button.nav-item[data-filter="mcp"]').click()
+        err_row = self.page.locator('[data-mcp-name="local-tool"]')
+        expect(err_row.locator(".led--red")).to_be_visible()
+        expect(err_row.locator(".chip--bad")).to_have_text("Error")
+        err_row.locator(".mcp-summary").click()
+        expect(err_row.locator(".row-drawer .probe-msg--err")).to_contain_text("MCP command was not found on PATH")
+
         # 5. Add MCP Server modal collapsible paste-to-fill populates fields in place.
         self.page.locator("#addMcpTopBtn").click()
         self.page.locator("#mcpModal .mcp-paste-summary").click()
