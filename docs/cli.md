@@ -147,6 +147,10 @@ For numeric routes, replace `effort` with a positive `thinking_budget` within `b
 
 Keys, roles and endpoints use the OS keyring or encrypted fallback `~/.runvil/credentials.vault.toml`.
 
+Edit settings in one Agent process at a time. Prompts can run concurrently using their startup settings. In the console, click Save, then Done. Done waits for pending saves before returning to the terminal or retrying setup. If a save fails, correct it and retry. The next CLI launch reads the saved settings. Restart a running daemon to pick them up.
+
+When changing a server and key together, supply both in one save. Agent validates both before writing. For model and search servers it removes the previous stored key before publishing a changed address. If storage fails, check the saved address and key status before retrying. If the address was saved but the replacement key failed, retry just the key. The console verifies a new key after saving it, so a failed verification can mean the saved key needs correction.
+
 | Command | Meaning |
 |---|---|
 | `login [PROVIDER] [--no-open]` | Local credentials console or OpenRouter OAuth. |
@@ -176,7 +180,7 @@ Starting a daemon or a fresh online run starts background verification and, if n
 
 Install only trusted native Plugins. Every loaded Plugin can read the complete startup credentials. A directory of prompts never supplies libraries. Configure trusted locations at launch. MCP calls cannot add Plugin paths or change the daemon keyring policy.
 
-The outbound `mcp` Plugin uses `~/.runvil/mcp.json` or the file named by `RUNVIL_MCP_CONFIG`. This is separate from clients connecting to Agent. For example, configure a local server and an HTTP server with the following application file.
+The outbound `mcp` Plugin reads enabled servers from the keystore configured through the `runvil auth` **MCP Servers** tab (and **MCP Registry** search tab). Setting `RUNVIL_MCP_CONFIG` selects that JSON file alone instead of keystore entries, even with `--no-keyring`. Automatic `~/.runvil/mcp.json` loading is removed; point `RUNVIL_MCP_CONFIG` at an existing file to keep using it, or add servers in `runvil auth`. A running daemon snapshots MCP settings at startup, so restart it after editing or toggling servers. If a workspace `runvil.toml` explicitly lists a disabled server in `[mcp].servers`, opening that workspace fails until the server is re-enabled or removed from `runvil.toml`. This is separate from clients connecting to Agent. For example, an explicit `RUNVIL_MCP_CONFIG` file configures a local server and an HTTP server as follows.
 
 ```json
 {"mcpServers":{"notes":{"command":"notes-server","args":["--stdio"]},"issues":{"url":"https://example.org/mcp","headers":{"Authorization":"Bearer ${env:ISSUES_TOKEN}"}}}}
@@ -199,7 +203,7 @@ Use a direct executable, optional literal arguments, an optional fixed `cwd` and
 
 - `--manifest` shows saved setup, workspace permissions and prepared Plugins. `--sources` previews prompts; `--source NAME` selects from `source_index`.
 - `--rounds --json` pairs each request with `attribution` when an answer is in view. It shows the configured provider, requested model, status and the model name reported by the service when available. These labels help explain a result. The provider may change the implementation behind a name. A copied request can have a different provider on its answer if the cutoff came between them.
-- `--rounds --json` shows tools and `request.binding`. `--details --json` pairs payloads with typed details and any raw exchanges. In recordings with reasoning controls, `payload.Chat` stores requested `effort` and `thinking_budget` alongside resolved `effective` settings. Compare `detail.Chat.binding.requested_options` with resolved `options` and the role constraint `required_thinking`. Older journals may omit these fields.
+- `--rounds --json` shows tools and `request.binding`. `--details --json` pairs payloads with typed details. Model answers contain the ordered output the prompt received, including tool calls and the data needed to continue the conversation. Live previews and network debugging copies stay outside the journal. In recordings with reasoning controls, `payload.Chat` stores requested `effort` and `thinking_budget` alongside resolved `effective` settings. Compare `detail.Chat.binding.requested_options` with resolved `options` and the role constraint `required_thinking`. Older journals may omit these fields.
 - For either view use `--from-seq N` (inclusive) and `--limit N` or `--tail N` (default 50, maximum 200). `--max-bytes N` bounds previews per field or payload (default 32768).
 - `--usage`, `--top N`, `--diff RUN_ID`: section totals, costly calls and same-journal comparisons. `--events`, `--effects`: events and compact requests/answers. Filter with `--task ID` or `--at N` (exclusive).
 - `--store`, `--vfs`: known UTF-8 files at finish or pause. `--at` rebuilds confirmed changes. Appending to unknown content can populate `manifest.vfs_unavailable`.

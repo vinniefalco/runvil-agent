@@ -132,6 +132,7 @@
 }
 
 * { box-sizing: border-box; }
+.button[hidden], .mcp-feedback[hidden], .probe-msg[hidden], .modal-overlay[hidden] { display: none; }
 
 @supports not selector(::-webkit-scrollbar) {
   * {
@@ -787,7 +788,249 @@ html, body {
   color: var(--cursor-text-secondary);
 }
 .probe-msg--ok { color: #66CA8B; }
+.probe-msg--warn { color: var(--cursor-yellow); }
 .probe-msg--err { color: var(--danger-text); }
+
+.chip--warn {
+  color: var(--cursor-yellow);
+  border-color: color-mix(in srgb, var(--cursor-yellow) 42%, transparent);
+  background: color-mix(in srgb, var(--cursor-yellow) 10%, transparent);
+}
+
+.config-usage {
+  font-size: var(--font-size-xs);
+  font-variant-numeric: tabular-nums;
+  margin-top: 2px;
+  color: var(--cursor-text-tertiary);
+}
+.config-usage--ok { color: #66CA8B; }
+.config-usage--warn { color: var(--cursor-yellow); }
+.config-usage--crit { color: var(--danger-text); }
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+:is(button, a, input, select, textarea, .row-summary):focus-visible {
+  outline: 2px solid var(--cursor-accent);
+  outline-offset: 2px;
+}
+
+.compact-nav {
+  display: none;
+  gap: 6px;
+  align-items: center;
+  flex-wrap: wrap;
+  padding: 10px 16px;
+  background: var(--cursor-sidebar);
+  border-bottom: 1px solid var(--border);
+}
+
+.mcp-banner {
+  padding: 10px 14px;
+  margin-bottom: var(--space-4);
+  font-size: var(--font-size-sm);
+  color: var(--cursor-yellow);
+  border-color: color-mix(in srgb, var(--cursor-yellow) 38%, transparent);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+.mcp-banner--err {
+  color: var(--danger-text);
+  border-color: color-mix(in srgb, var(--danger) 42%, transparent);
+}
+.mcp-note {
+  margin: 0 0 var(--space-4);
+  font-size: var(--font-size-xs);
+  color: var(--cursor-text-tertiary);
+}
+.mcp-summary {
+  grid-template-columns: 14px minmax(110px, 160px) minmax(0, 1fr) 64px 112px 92px;
+}
+.mcp-target-preview {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+  justify-self: start;
+}
+.mcp-editor-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+.mcp-top-row {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+.mcp-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--font-size-sm);
+  color: var(--cursor-text-primary);
+  cursor: pointer;
+  padding-bottom: 4px;
+}
+.mcp-transport-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 240px;
+}
+.mcp-transport-field label {
+  font-size: var(--font-size-xs);
+  color: var(--cursor-text-secondary);
+}
+.mcp-transport-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.mcp-textarea {
+  width: 100%;
+  padding: 6px 10px;
+  border: 1px solid var(--cursor-stroke-secondary);
+  border-radius: var(--radius);
+  background: var(--cursor-bg-input-field);
+  color: var(--cursor-text-primary);
+  font-family: var(--code-font);
+  font-size: var(--font-size-xs);
+  resize: vertical;
+}
+.mcp-kv-fieldset {
+  border: 1px solid var(--cursor-stroke-tertiary);
+  border-radius: var(--radius-lg);
+  padding: 10px 12px;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.mcp-kv-legend {
+  font-size: var(--font-size-xs);
+  color: var(--cursor-text-secondary);
+  padding: 0 4px;
+}
+.mcp-kv-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.mcp-kv-row {
+  display: grid;
+  grid-template-columns: minmax(110px, 160px) minmax(0, 1fr) auto;
+  gap: 6px;
+  align-items: center;
+}
+.mcp-kv-key { min-width: 0; }
+.mcp-kv-val { min-width: 0; }
+.mcp-kv-rm { height: var(--height-sm); }
+.mcp-feedback {
+  font-size: var(--font-size-xs);
+  padding: 6px 10px;
+  border-radius: var(--radius);
+}
+.mcp-feedback--err {
+  color: var(--danger-text);
+  background: color-mix(in srgb, var(--danger) 10%, transparent);
+}
+.mcp-feedback--warn {
+  color: var(--cursor-yellow);
+  background: color-mix(in srgb, var(--cursor-yellow) 10%, transparent);
+}
+.registry-search-bar {
+  display: flex;
+  gap: var(--space-2);
+  margin-bottom: var(--space-3);
+}
+.registry-search-input { flex: 1; min-width: 0; height: var(--height-base); }
+.registry-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-bottom: var(--space-4);
+}
+.registry-card {
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.registry-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+.registry-title-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.registry-entry-title {
+  margin: 0;
+  font-size: var(--font-size-lg);
+  font-weight: var(--font-weight-medium);
+}
+.registry-desc {
+  margin: 0;
+  font-size: var(--font-size-sm);
+  color: var(--cursor-text-secondary);
+}
+.registry-links {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.registry-choices {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 4px;
+  border-top: 1px solid var(--cursor-stroke-quaternary);
+}
+.registry-choice-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.registry-choice-info {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+  flex: 1;
+}
+.registry-choice-note {
+  font-size: var(--font-size-xs);
+  color: var(--cursor-yellow);
+  width: 100%;
+}
+.modal-card--wide {
+  width: min(600px, calc(100vw - 24px));
+  max-height: calc(100vh - 32px);
+  display: flex;
+  flex-direction: column;
+}
+.modal-card--wide .modal-body {
+  overflow-y: auto;
+}
 
 .empty-state {
   padding: 36px 24px;
@@ -799,9 +1042,10 @@ html, body {
 /* Blurred toast stack from @workshop/look/toast.css */
 .toast-stack {
   position: fixed;
-  bottom: 16px;
+  /* Keep the sidebar's Add and Done controls visible during a save. */
+  bottom: 96px;
   left: 16px;
-  z-index: 60;
+  z-index: 90;
   display: flex;
   flex-direction: column;
   pointer-events: none;
@@ -839,9 +1083,20 @@ html, body {
 .toast--info .toast-dot { background: var(--toast-icon-info); }
 
 @media (max-width: 760px) {
-  .shell { grid-template-columns: 1fr; }
+  .shell { grid-template-columns: 1fr; grid-template-rows: auto 1fr; }
   .sidebar { display: none; }
-  .main { padding: 20px; }
+  .compact-nav { display: flex; }
+  .main { padding: 16px; }
+  .mcp-summary { grid-template-columns: 14px minmax(0, 1fr) auto auto; }
+  .mcp-summary .mcp-target-preview, .mcp-summary .chip:not(.chip--warn):not(.chip--bad) { display: none; }
+  .mcp-kv-row { grid-template-columns: 1fr; }
+  .toast-stack { bottom: 16px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
 }
 </style>
 </head>
@@ -853,6 +1108,7 @@ html, body {
       <div class="brand-meta">
         <div class="brand-title">Runvil Credentials</div>
         <div class="brand-sub" id="storeLabel">Loading keystore...</div>
+        <div class="config-usage" id="configUsage" title="Compressed settings blob compared to the 2,560-byte native keyring threshold before encrypted vault fallback. Separate from the 256 KiB uncompressed JSON limit.">Config: loading...</div>
       </div>
     </div>
 
@@ -870,6 +1126,12 @@ html, body {
       </button>
       <button class="nav-item" data-filter="roles" type="button">
         <span>Models &amp; Roles</span><span class="nav-badge" id="count-roles">0/5</span>
+      </button>
+      <button class="nav-item" data-filter="mcp" type="button">
+        <span>MCP Servers</span><span class="nav-badge" id="count-mcp">0</span>
+      </button>
+      <button class="nav-item" data-filter="registry" type="button">
+        <span>MCP Registry</span><span class="nav-badge">v0.1</span>
       </button>
       <div class="sidebar-sep"></div>
       <button class="nav-item" data-filter="frontier" type="button">
@@ -899,6 +1161,14 @@ html, body {
     </div>
   </aside>
 
+  <nav class="compact-nav" id="compactNav" aria-label="Compact settings navigation">
+    <button class="button button-secondary" data-filter="all" type="button">Providers</button>
+    <button class="button button-ghost" data-filter="roles" type="button">Roles</button>
+    <button class="button button-ghost" data-filter="mcp" type="button">MCP Servers</button>
+    <button class="button button-ghost" data-filter="registry" type="button">MCP Registry</button>
+    <span class="config-usage" id="compactConfigUsage">Config: loading...</span>
+  </nav>
+
   <main class="main">
     <div class="main-inner">
       <header class="page-header">
@@ -909,6 +1179,7 @@ html, body {
           </p>
         </div>
         <div class="header-actions">
+          <button id="addMcpTopBtn" class="button button-outline" type="button" hidden>+ Add MCP Server</button>
           <button id="addCustomTopBtn" class="button button-outline" type="button">+ Add Endpoint</button>
           <button id="verifyAllBtn" class="button button-outline" type="button">Test Configured</button>
           <button id="doneTopBtn" class="button button-accent" type="button">Done</button>
@@ -957,6 +1228,19 @@ html, body {
   </div>
 </div>
 
+<div class="modal-overlay" id="mcpModal" hidden>
+  <div class="modal-card modal-card--wide" role="dialog" aria-modal="true" aria-labelledby="mcpModalTitle">
+    <div class="modal-head" id="mcpModalTitle">Add MCP Server</div>
+    <div class="modal-body" id="mcpModalBody"></div>
+    <div class="probe-msg" id="mcpModalProbe" hidden style="padding:0 18px 8px;"></div>
+    <div class="modal-foot">
+      <button id="cancelMcpBtn" class="button button-ghost" type="button">Cancel</button>
+      <button id="testMcpBtn" class="button button-secondary" type="button">Test</button>
+      <button id="saveMcpBtn" class="button button-primary" type="button">Save Server</button>
+    </div>
+  </div>
+</div>
+
 <div class="toast-stack" id="toastStack"></div>
 
 <script>
@@ -978,6 +1262,9 @@ html, body {
     providers: [],
     roles: {},
     roleDrafts: {},
+    configUsage: null,
+    mcpServers: [],
+    mcpOverrideActive: false,
     discovered: [],
     loadingModels: false,
     filter: 'all',
@@ -990,6 +1277,9 @@ html, body {
     revealed: Object.create(null),
     busy: Object.create(null)
   };
+  let statusSeq = 0;
+  let mcpCtrl = null;
+  let registryCtrl = null;
 
   const CATEGORY_TITLES = {
     frontier: 'Frontier Models & Aggregators',
@@ -1018,11 +1308,28 @@ html, body {
       'Content-Type': 'application/json'
     }, options.headers || {});
     const res = await fetch(path, Object.assign({}, options, { headers }));
-    const data = await res.json().catch(() => ({}));
+    const data = await res.json();
     if (!res.ok) {
       throw new Error(data.error || `HTTP ${res.status}`);
     }
     return data;
+  }
+
+  const pendingSaves = new Map();
+  const failedSaves = new Set();
+  let closing = false;
+
+  // Track the whole edit, including the status refresh, for both Done buttons.
+  function trackSave(target, action) {
+    if (closing || pendingSaves.has(target)) return;
+    const pending = action()
+      .then(() => failedSaves.delete(target))
+      .catch(err => {
+        failedSaves.add(target);
+        showToast(err.message, 'error');
+      })
+      .finally(() => pendingSaves.delete(target));
+    pendingSaves.set(target, pending);
   }
 
   function isConfigured(p) {
@@ -1055,6 +1362,39 @@ html, body {
     return { cls: 'chip', led: 'led', label: 'Not set' };
   }
 
+  function renderConfigUsage() {
+    const usage = state.configUsage;
+    const nodes = [
+      document.getElementById('configUsage'),
+      document.getElementById('compactConfigUsage')
+    ];
+    for (const node of nodes) {
+      if (!node) continue;
+      node.className = 'config-usage';
+      if (!usage) {
+        node.textContent = 'Config: unavailable';
+        node.setAttribute('aria-label', 'Compressed config size unavailable');
+        continue;
+      }
+      const used = Number(usage.used_bytes);
+      const limit = Number(usage.limit_bytes);
+      let cls = 'config-usage--ok';
+      let tier = 'OK';
+      if (used * 10 >= limit * 9) {
+        cls = 'config-usage--crit';
+        tier = 'Critical';
+      } else if (used * 2 >= limit) {
+        cls = 'config-usage--warn';
+        tier = 'Warning';
+      }
+      const text = `Config: ${used.toLocaleString()} / ${limit.toLocaleString()} bytes`;
+      node.classList.add(cls);
+      node.textContent = text;
+      node.setAttribute('aria-label', `${text} (${tier})`);
+      node.title = 'Compressed settings blob compared to the 2,560-byte native keyring threshold before encrypted vault fallback. Separate from the 256 KiB uncompressed JSON limit.';
+    }
+  }
+
   function updateCounts() {
     const all = state.providers.length;
     const configured = state.providers.filter(isConfigured).length;
@@ -1070,7 +1410,9 @@ html, body {
     document.getElementById('count-tools').textContent = String(tools);
     const assignedRoles = Object.values(state.roles).filter(Boolean).length;
     document.getElementById('count-roles').textContent = `${assignedRoles}/5`;
+    document.getElementById('count-mcp').textContent = String(state.mcpServers.length);
     document.getElementById('storeLabel').textContent = state.storageLabel;
+    renderConfigUsage();
   }
 
   function matchesFilter(p) {
@@ -1087,7 +1429,7 @@ html, body {
   function render(focus = '') {
     const target = focus && state.providers.find(p => p.id === focus);
     if (target) {
-      if (state.filter === 'roles' || !matchesFilter(target)) {
+      if (['roles', 'mcp', 'registry'].includes(state.filter) || !matchesFilter(target)) {
         selectFilter(document.querySelector('#navList [data-filter="all"]'));
         if (!matchesFilter(target)) {
           state.query = '';
@@ -1097,11 +1439,37 @@ html, body {
       state.expandedId = focus;
     }
     updateCounts();
-    const root = document.getElementById('groupsRoot');
+    const isMcp = state.filter === 'mcp';
+    const isRegistry = state.filter === 'registry';
+    document.getElementById('addMcpTopBtn').hidden = !isMcp;
+    document.getElementById('addCustomTopBtn').hidden = isMcp || isRegistry;
+    document.getElementById('verifyAllBtn').hidden = isMcp || isRegistry;
+    let root = document.getElementById('groupsRoot');
+    const prevActive = document.activeElement;
+    const prevId = prevActive && root.contains(prevActive) && prevActive.id ? prevActive.id : null;
+    const prevSelStart = prevId && typeof prevActive.selectionStart === 'number' ? prevActive.selectionStart : null;
+    const prevSelEnd = prevId && typeof prevActive.selectionEnd === 'number' ? prevActive.selectionEnd : null;
     root.innerHTML = '';
 
     if (state.filter === 'roles') {
       renderRolesAndModelsView(root);
+      return;
+    }
+    if (isMcp) {
+      if (mcpCtrl) mcpCtrl.renderMcpView(root);
+      return;
+    }
+    if (isRegistry) {
+      if (registryCtrl) registryCtrl.renderRegistryView(root);
+      if (prevId) {
+        const nextEl = document.getElementById(prevId);
+        if (nextEl) {
+          nextEl.focus();
+          if (prevSelStart != null && prevSelEnd != null && typeof nextEl.setSelectionRange === 'function') {
+            nextEl.setSelectionRange(prevSelStart, prevSelEnd);
+          }
+        }
+      }
       return;
     }
 
@@ -1313,13 +1681,14 @@ html, body {
     const rightActions = document.createElement('div');
     rightActions.className = 'drawer-footer-right';
 
+    const target = `provider:${p.id}`;
     if (p.is_custom || p.saved_for_other_url || (p.source !== 'unset' && p.source !== 'env')) {
       const rmBtn = document.createElement('button');
       rmBtn.type = 'button';
       rmBtn.className = 'button button-danger';
       rmBtn.disabled = busy;
       rmBtn.textContent = p.is_custom ? 'Delete' : 'Remove';
-      rmBtn.addEventListener('click', () => removeKey(p.id, p.display_name));
+      rmBtn.addEventListener('click', () => trackSave(target, () => removeKey(p.id, p.display_name)));
       rightActions.appendChild(rmBtn);
     }
 
@@ -1332,7 +1701,7 @@ html, body {
     const saveBtn = document.createElement('button');
     saveBtn.type = 'button';
     saveBtn.textContent = busy ? 'Saving...' : 'Save';
-    saveBtn.addEventListener('click', () => saveKey(p.id));
+    saveBtn.addEventListener('click', () => trackSave(target, () => saveKey(p.id)));
 
     const syncButtons = () => {
       const keyDirty = Boolean((state.drafts[p.id] || '').trim());
@@ -1353,7 +1722,7 @@ html, body {
     });
     input.addEventListener('keydown', (e) => {
       if (e.key === 'Enter' && !saveBtn.disabled) {
-        saveKey(p.id);
+        saveBtn.click();
       }
     });
     urlIn.addEventListener('input', (e) => {
@@ -1362,7 +1731,7 @@ html, body {
     });
     urlIn.addEventListener('keydown', (e) => {
       if (e.key === 'Enter' && !saveBtn.disabled) {
-        saveKey(p.id);
+        saveBtn.click();
       }
     });
 
@@ -1392,11 +1761,18 @@ html, body {
   }
 
   async function refreshStatus({ startup = false, focus = '' } = {}) {
+    const seq = (statusSeq += 1);
     const res = await api('/api/status', { method: 'GET' });
+    if (seq !== statusSeq) return;
     state.storageLabel = res.storage_label;
     state.providers = res.providers;
+    state.configUsage = res.config_usage ?? null;
+    state.mcpServers = res.mcp_servers ?? [];
+    state.mcpOverrideActive = Boolean(res.mcp_override_active);
+    // A provider save can finish while a role edit is still pending.
+    const edits = roleUpdates();
     state.roles = res.roles || {};
-    state.roleDrafts = Object.assign({}, state.roles);
+    state.roleDrafts = Object.assign({}, state.roles, edits);
     // The server repeats its launch target on every refresh.
     render(startup ? hashParams.get('focus') || res.focus : focus);
   }
@@ -1417,31 +1793,32 @@ html, body {
     }
   }
 
-  async function saveRoles() {
-    try {
-      const updates = {};
-      for (const role of Object.keys(Object.assign({}, state.roles, state.roleDrafts))) {
-        const before = (state.roles[role] || '').trim();
-        const after = (state.roleDrafts[role] || '').trim();
-        if (before !== after) {
-          updates[role] = after || null;
-        }
+  function roleUpdates() {
+    const updates = {};
+    for (const role of Object.keys(Object.assign({}, state.roles, state.roleDrafts))) {
+      const before = (state.roles[role] || '').trim();
+      const after = (state.roleDrafts[role] || '').trim();
+      if (before !== after) {
+        updates[role] = after || null;
       }
-      if (Object.keys(updates).length === 0) {
-        showToast('No role changes to save.', 'info');
-        return;
-      }
-      const res = await api('/api/roles', {
-        method: 'PUT',
-        body: JSON.stringify({ updates })
-      });
-      state.roles = res.roles || {};
-      state.roleDrafts = Object.assign({}, state.roles);
-      render();
-      showToast(`Saved role bindings to ${state.storageLabel}.`, 'success');
-    } catch (err) {
-      showToast(err.message, 'error');
     }
+    return updates;
+  }
+
+  async function saveRoles() {
+    const updates = roleUpdates();
+    if (Object.keys(updates).length === 0) {
+      showToast('No role changes to save.', 'info');
+      return;
+    }
+    const res = await api('/api/roles', {
+      method: 'PUT',
+      body: JSON.stringify({ updates })
+    });
+    state.roles = res.roles || {};
+    state.roleDrafts = Object.assign({}, state.roles);
+    await refreshStatus();
+    showToast(`Saved role bindings to ${state.storageLabel}.`, 'success');
   }
 
   function renderRolesAndModelsView(root) {
@@ -1487,7 +1864,7 @@ html, body {
     saveRolesBtn.type = 'button';
     saveRolesBtn.className = 'button button-primary';
     saveRolesBtn.textContent = 'Save Roles';
-    saveRolesBtn.addEventListener('click', saveRoles);
+    saveRolesBtn.addEventListener('click', () => trackSave('roles', saveRoles));
 
     btnBar.append(fetchBtn, saveRolesBtn);
     roleHead.append(roleLbl, btnBar);
@@ -1597,6 +1974,12 @@ html, body {
     return k || s || res.stored_in;
   }
 
+  function checkVerification(res) {
+    if (res.verify && !['valid', 'valid_rate_limited'].includes(res.verify.status)) {
+      throw new Error(`${res.status.display_name} verification failed after storage: ${res.verify.message}`);
+    }
+  }
+
   async function saveKey(id) {
     const raw = (state.drafts[id] || '').trim();
     const provider = state.providers.find(p => p.id === id);
@@ -1605,8 +1988,7 @@ html, body {
       ? state.urlDrafts[id]
       : (canSaveDefaultLocal ? provider.effective_base_url : undefined);
     if (!raw && urlDraft === undefined) {
-      showToast('Paste an API key or edit Base URL before clicking Save.', 'error');
-      return;
+      throw new Error('Paste an API key or edit Base URL before clicking Save.');
     }
     state.busy[id] = true;
     render();
@@ -1629,13 +2011,8 @@ html, body {
         delete state.probes[id];
       }
       await refreshStatus();
-      const ok = !res.verify || res.verify.status === 'valid' || res.verify.status === 'valid_rate_limited';
-      showToast(
-        ok ? `Saved ${res.status.display_name} to ${formatSaveLocations(res)}.` : `Saved ${res.status.display_name}, though verification failed.`,
-        ok ? 'success' : 'error'
-      );
-    } catch (err) {
-      showToast(err.message, 'error');
+      checkVerification(res);
+      showToast(`Saved ${res.status.display_name} to ${formatSaveLocations(res)}.`, 'success');
     } finally {
       state.busy[id] = false;
       render();
@@ -1651,8 +2028,6 @@ html, body {
       delete state.urlDrafts[id];
       await refreshStatus();
       showToast(`Removed ${displayName || id}.`, 'info');
-    } catch (err) {
-      showToast(err.message, 'error');
     } finally {
       state.busy[id] = false;
       render();
@@ -1708,22 +2083,67 @@ html, body {
   }
 
   async function closeServer() {
+    if (closing) return;
+    closing = true;
+    const shell = document.querySelector('.shell');
+    const modal = document.getElementById('customModal');
+    const mcpModal = document.getElementById('mcpModal');
+    const buttons = [document.getElementById('doneTopBtn'), document.getElementById('doneSidebarBtn')];
+    const labels = buttons.map(btn => btn.textContent);
+    shell.inert = modal.inert = mcpModal.inert = true;
+    for (const btn of buttons) {
+      btn.disabled = true;
+      btn.textContent = pendingSaves.size ? 'Saving...' : 'Closing...';
+    }
     try {
-      await api('/api/done', { method: 'POST', body: '{}' });
-    } catch (_) {}
-    document.body.innerHTML = '<div style="display:grid;place-items:center;height:100vh;color:#F0F0F0BD;font-family:sans-serif;">Credentials saved. You can close this browser tab and return to your terminal.</div>';
+      await Promise.all(pendingSaves.values());
+      if (failedSaves.size) {
+        failedSaves.clear();
+        throw new Error('Check the error and retry, or click Done again to close.');
+      }
+      const result = await api('/api/done', { method: 'POST', body: '{}' });
+      if (!result.ok) throw new Error('The server did not confirm shutdown.');
+    } catch (err) {
+      closing = shell.inert = modal.inert = mcpModal.inert = false;
+      buttons.forEach((btn, i) => {
+        btn.disabled = false;
+        btn.textContent = labels[i];
+      });
+      showToast(err.message, 'error');
+      return;
+    }
+    document.body.innerHTML = '<div style="display:grid;place-items:center;height:100vh;color:#F0F0F0BD;font-family:sans-serif;">Console closed. You can close this browser tab and return to your terminal.</div>';
     window.close();
   }
 
   function selectFilter(btn) {
-    state.filter = btn.dataset.filter;
+    if (!btn) return;
+    const filter = btn.dataset.filter;
+    state.filter = filter;
     for (const item of document.querySelectorAll('#navList .nav-item')) {
-      item.classList.toggle('active', item === btn);
+      item.classList.toggle('active', item.dataset.filter === filter);
     }
-    document.getElementById('sectionHeading').textContent = btn.querySelector('span').textContent;
+    for (const item of document.querySelectorAll('#compactNav button[data-filter]')) {
+      const active = item.dataset.filter === filter;
+      item.classList.toggle('button-secondary', active);
+      item.classList.toggle('button-ghost', !active);
+    }
+    const labelMap = {
+      mcp: 'MCP Servers',
+      registry: 'MCP Registry',
+    };
+    const subMap = {
+      mcp: 'Configure outbound Streamable HTTP and local stdio MCP servers stored in your keystore.',
+      registry: 'Search the official MCP Registry and review drafts before adding them locally.',
+      roles: 'Assign model roles and discover models across configured providers.',
+    };
+    const heading = labelMap[filter] || btn.querySelector('span')?.textContent || btn.textContent;
+    document.getElementById('sectionHeading').textContent = heading;
+    document.getElementById('sectionSubheading').textContent =
+      subMap[filter] || 'Paste API keys, configure Unsloth / RunPod / custom endpoints, or mint an OpenRouter key via PKCE.';
   }
 
-  document.getElementById('navList').addEventListener('click', (e) => {
+  const handleNavClick = (e) => {
     const btn = e.target.closest('button[data-filter]');
     if (!btn) return;
     selectFilter(btn);
@@ -1732,6 +2152,11 @@ html, body {
       return;
     }
     render();
+  };
+  document.getElementById('navList').addEventListener('click', handleNavClick);
+  document.getElementById('compactNav').addEventListener('click', handleNavClick);
+  document.getElementById('addMcpTopBtn').addEventListener('click', (e) => {
+    if (mcpCtrl) mcpCtrl.openMcpEditor(null, e.currentTarget);
   });
 
   const searchInput = document.getElementById('searchInput');
@@ -1768,36 +2193,32 @@ html, body {
     const dialect = document.getElementById('custDialect').value;
     const value = document.getElementById('custKey').value.trim();
     if (!id || !base_url) {
-      showToast('Provider Prefix and Base URL are required.', 'error');
-      return;
+      throw new Error('Provider Prefix and Base URL are required.');
     }
-    try {
-      const res = await api('/api/custom-endpoints', {
-        method: 'POST',
-        body: JSON.stringify({
-          id,
-          display_name,
-          base_url,
-          dialect,
-          value: value || null,
-          verify: Boolean(value)
-        })
-      });
-      if (res.verify) {
-        state.probes[res.status.id] = res.verify;
-      }
-      closeCustomModal();
-      await refreshStatus({ focus: res.status.id });
-      showToast(`Created custom endpoint '${res.status.id}' (${formatSaveLocations(res)}, --model ${res.status.id}/<model>).`, 'success');
-    } catch (err) {
-      showToast(err.message, 'error');
+    const res = await api('/api/custom-endpoints', {
+      method: 'POST',
+      body: JSON.stringify({
+        id,
+        display_name,
+        base_url,
+        dialect,
+        value: value || null,
+        verify: Boolean(value)
+      })
+    });
+    if (res.verify) {
+      state.probes[res.status.id] = res.verify;
     }
+    closeCustomModal();
+    await refreshStatus({ focus: res.status.id });
+    checkVerification(res);
+    showToast(`Created custom endpoint '${res.status.id}' (${formatSaveLocations(res)}, --model ${res.status.id}/<model>).`, 'success');
   }
 
   document.getElementById('addCustomTopBtn').addEventListener('click', openCustomModal);
   document.getElementById('addCustomSidebarBtn').addEventListener('click', openCustomModal);
   document.getElementById('cancelCustomBtn').addEventListener('click', closeCustomModal);
-  document.getElementById('saveCustomBtn').addEventListener('click', submitCustomModal);
+  document.getElementById('saveCustomBtn').addEventListener('click', () => trackSave('custom', submitCustomModal));
   document.getElementById('customModal').addEventListener('click', (e) => {
     if (e.target.id === 'customModal') closeCustomModal();
   });
@@ -1812,7 +2233,33 @@ html, body {
     showToast('OpenRouter PKCE authorization failed.', 'error');
   }
 
-  refreshStatus({ startup: true }).catch(err => showToast(err.message, 'error'));
+  async function boot() {
+    try {
+      const [mcpMod, regMod] = await Promise.all([import('/mcp.js'), import('/registry.js')]);
+      mcpCtrl = mcpMod.createMcpController({
+        api,
+        trackSave,
+        showToast,
+        refreshStatus,
+        render,
+        switchView: (filter) => {
+          const btn = document.querySelector(`#navList [data-filter="${filter}"]`);
+          selectFilter(btn);
+        },
+        getState: () => state,
+      });
+      registryCtrl = regMod.createRegistryController({
+        api,
+        render,
+        openMcpEditor: (draft, triggerEl) => mcpCtrl.openMcpEditor(draft, triggerEl),
+        showToast,
+      });
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error');
+    }
+    await refreshStatus({ startup: true });
+  }
+  boot().catch(err => showToast(err.message, 'error'));
 })();
 </script>
 </body>

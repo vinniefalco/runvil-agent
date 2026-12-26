@@ -22,7 +22,7 @@ use super::{ExecEnv, ModelOptions, Redactor, RunCancel, SharedRuntime};
 #[derive(Clone)]
 pub(super) struct CredentialPolicy {
     pub(super) no_keyring: bool,
-    vault: Option<PathBuf>,
+    pub(super) vault: Option<PathBuf>,
 }
 
 impl SharedRuntime {

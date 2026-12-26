@@ -274,6 +274,26 @@ fn reject_gemini_update(creds: &std::path::Path) {
     assert_eq!(result.status.code(), Some(3));
     assert!(!String::from_utf8_lossy(&result.stderr).contains("rejected-test-key"));
     rejected.stop();
+
+    // Without verification the store must still reject the empty key before
+    // writing the new URL. The caller probes the original server next.
+    let result = isolated_bin(creds)
+        .args([
+            "auth",
+            "set",
+            "gemini",
+            "--stdin",
+            "--url",
+            "http://127.0.0.1:1/rejected",
+            "--error-format",
+            "json",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(2));
+    let diagnostic: Value = serde_json::from_slice(&result.stderr).unwrap();
+    assert_eq!(diagnostic["code"], "auth.invalid_input");
 }
 
 #[test]

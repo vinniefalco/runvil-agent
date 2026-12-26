@@ -754,7 +754,7 @@ async fn prepare_host_and_env(
     }
     let app = hooks.runtime.application.as_deref();
     if let Some(app) = app {
-        app.model.add_secrets(&mut redactor);
+        app.add_secrets(&mut redactor);
     }
     if let Err(error) = workspace::resolve(&hooks.runtime, &mut request, &mut archived).await {
         return Err(parse_failure(error, redactor, initial_display, offline));

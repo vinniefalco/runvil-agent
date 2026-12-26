@@ -76,12 +76,20 @@ pub(super) struct Application {
     pub(super) approved: Arc<Approved>,
     pub(super) host: Arc<Host>,
     servers: Vec<String>,
+    mcp_secrets: Vec<SecretString>,
     pub(super) searched_dirs: Vec<PathBuf>,
     pub(super) live: bool,
     rag: super::rag::Settings,
 }
 
 impl Application {
+    pub(super) fn add_secrets(&self, redactor: &mut Redactor) {
+        self.model.add_secrets(redactor);
+        for secret in &self.mcp_secrets {
+            redactor.add_secret(secret.expose_secret());
+        }
+    }
+
     pub(super) fn execution_host(&self, offline: bool) -> Arc<Host> {
         if offline && self.live {
             return Host::builder(Arc::new(PromptSet::new()))
@@ -104,29 +112,55 @@ fn error(reason: impl Into<String>) -> Error {
     Error::setup("workspace", reason.into())
 }
 
-fn configured_servers() -> Result<serde_json::Map<String, Value>, Error> {
+struct ConfiguredMcp {
+    file_servers: serde_json::Map<String, Value>,
+    resolved_servers: serde_json::Map<String, Value>,
+    secrets: Vec<SecretString>,
+}
+
+fn configured_servers(
+    credentials: Option<&super::live::CredentialPolicy>,
+) -> Result<ConfiguredMcp, Error> {
     #[derive(Deserialize)]
     struct Config {
         #[serde(rename = "mcpServers", deserialize_with = "unique_servers")]
         servers: serde_json::Map<String, Value>,
     }
-    let explicit = std::env::var_os("RUNVIL_MCP_CONFIG").map(PathBuf::from);
-    let Some(path) = explicit
-        .clone()
-        .or_else(|| std::env::home_dir().map(|dir| dir.join(".runvil/mcp.json")))
-    else {
-        return Ok(serde_json::Map::default());
+    if let Some(path) = std::env::var_os("RUNVIL_MCP_CONFIG").map(PathBuf::from) {
+        let bytes = fs::read(path).map_err(|_| error("cannot read application mcp.json"))?;
+        let file_servers = serde_json::from_slice::<Config>(&bytes)
+            .map(|c| c.servers)
+            .map_err(|_| error("invalid mcp.json, expected a unique mcpServers object"))?;
+        return Ok(ConfiguredMcp {
+            file_servers,
+            resolved_servers: serde_json::Map::default(),
+            secrets: Vec::new(),
+        });
+    }
+    let Some(policy) = credentials.filter(|policy| !policy.no_keyring) else {
+        return Ok(ConfiguredMcp {
+            file_servers: serde_json::Map::default(),
+            resolved_servers: serde_json::Map::default(),
+            secrets: Vec::new(),
+        });
     };
-    let bytes = match fs::read(path) {
-        Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && explicit.is_none() => {
-            return Ok(serde_json::Map::default());
-        }
-        Err(_) => return Err(error("cannot read application mcp.json")),
+    let store = match &policy.vault {
+        Some(dir) => runvil_keys::KeyStore::open_vault_only(dir.clone()),
+        None => runvil_keys::KeyStore::open_default(),
     };
-    serde_json::from_slice::<Config>(&bytes)
-        .map(|c| c.servers)
-        .map_err(|_| error("invalid mcp.json, expected a unique mcpServers object"))
+    let resolved = store.resolve_mcp_servers()?;
+    let mut resolved_servers = serde_json::Map::new();
+    let mut secrets = Vec::new();
+    for entry in resolved {
+        secrets.extend(entry.secret_values().into_iter().cloned());
+        let json = entry.to_json();
+        resolved_servers.insert(entry.name, json);
+    }
+    Ok(ConfiguredMcp {
+        file_servers: serde_json::Map::default(),
+        resolved_servers,
+        secrets,
+    })
 }
 
 fn unique_servers<'de, D: serde::Deserializer<'de>>(
@@ -158,6 +192,7 @@ fn install(
     model: ModelOptions,
     plugins: PluginOptions,
     startup: Startup,
+    credentials: Option<&super::live::CredentialPolicy>,
 ) -> Result<Application, Error> {
     let live = startup != Startup::Offline;
     let DiscoveredPlugins {
@@ -177,13 +212,22 @@ fn install(
     })?;
     let mut document = serde_json::Map::new();
     let mut servers = Vec::new();
+    let mut mcp_secrets = Vec::new();
     if live {
         if startup == Startup::Continuation {
             document.insert("mcpDeferred".into(), Value::Bool(true));
         }
-        let entries = configured_servers()?;
-        servers.extend(entries.keys().cloned());
-        document.insert("mcpServers".into(), Value::Object(entries));
+        let configured = configured_servers(credentials)?;
+        servers.extend(configured.file_servers.keys().cloned());
+        servers.extend(configured.resolved_servers.keys().cloned());
+        mcp_secrets = configured.secrets;
+        document.insert("mcpServers".into(), Value::Object(configured.file_servers));
+        if !configured.resolved_servers.is_empty() {
+            document.insert(
+                "mcpResolvedServers".into(),
+                Value::Object(configured.resolved_servers),
+            );
+        }
         let providers: serde_json::Map<String, Value> = model
             .endpoints
             .iter()
@@ -236,6 +280,7 @@ fn install(
         approved,
         host,
         servers,
+        mcp_secrets,
         searched_dirs,
         live,
         rag,
@@ -291,9 +336,12 @@ impl SharedRuntime {
             model.search_rps = broker::resolve_search_rps(model.search_rps)?;
             self.resolve_options(model, Redactor::default()).await?
         };
-        let app = tokio::task::spawn_blocking(move || install(model, plugins, startup))
-            .await
-            .map_err(|_| error("application startup failed"))??;
+        let credentials = self.credentials.clone();
+        let app = tokio::task::spawn_blocking(move || {
+            install(model, plugins, startup, credentials.as_ref())
+        })
+        .await
+        .map_err(|_| error("application startup failed"))??;
         self.application = Some(Arc::new(app));
         Ok(self)
     }

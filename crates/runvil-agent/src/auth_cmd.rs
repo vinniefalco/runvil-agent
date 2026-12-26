@@ -242,16 +242,11 @@ async fn run_set(mut args: AuthSetArgs) -> Result<(), (Diagnostic, ErrorFormat)>
         }
     }
 
-    let settings_storage = if let Some(custom_url) = args.url.as_deref() {
-        provider
-            .set_base_url(Some(custom_url))
-            .map_err(|err| (map_auth_error(err), args.error_format))?
-    } else {
-        None
-    };
-    let key_storage = provider
-        .set_key(&raw)
-        .map_err(|err| (map_auth_error(err), args.error_format))?;
+    let (settings_storage, key_storage) = match args.url.as_deref() {
+        Some(url) => provider.set_key_and_base_url(&raw, url),
+        None => provider.set_key(&raw).map(|kind| (None, kind)),
+    }
+    .map_err(|err| (map_auth_error(err), args.error_format))?;
     eprintln!(
         "saved: {} ({}) stored in {}",
         entry.display_name,

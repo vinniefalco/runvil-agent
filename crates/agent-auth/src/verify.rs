@@ -5,14 +5,23 @@ use std::num::NonZeroU64;
 use std::time::Duration;
 
 use reqwest::Client;
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use runvil_client::{BaseUrl, Client as ProviderClient, Endpoint};
 use runvil_keys::{
-    ModelSourceState, ProbeKind, ProviderEntry, ProviderKind, validate_http_base, validate_secret,
+    ModelSourceState, ProbeKind, ProviderEntry, ProviderKind, ResolvedMcpHttp, validate_http_base,
+    validate_secret,
 };
 use runvil_types::{Error, ErrorCode, ModelDescriptor, SecretString};
 use serde::Serialize;
+use serde_json::{Value, json};
 
 use crate::CredentialStore;
+
+const MCP_MODERN_VERSION: &str = "2026-07-28";
+const MCP_LEGACY_VERSION: &str = "2025-11-25";
+const MCP_PING_DEADLINE: Duration = Duration::from_secs(10);
+const MCP_CLEANUP_DEADLINE: Duration = Duration::from_secs(2);
+const MAX_PING_BODY_BYTES: usize = 64 * 1024;
 
 const VERIFY_TIMEOUT: Duration = Duration::from_secs(12);
 const MAX_MODELS_BYTES: NonZeroU64 = {
@@ -327,6 +336,328 @@ async fn probe_special_http(
     }
 }
 
+/// Performs a lightweight reachability and authentication probe against a
+/// resolved remote HTTP MCP endpoint without running `tools/list`.
+///
+/// Prefers MCP `2026-07-28` `server/discover`, retries once when the server
+/// advertises a mutually supported modern revision, and falls back to legacy
+/// `initialize` only on an HTTP 400 response lacking a recognized modern error.
+pub(crate) async fn ping_mcp_http(target: ResolvedMcpHttp) -> VerifyOutcome {
+    let result = tokio::time::timeout(MCP_PING_DEADLINE, ping_mcp_inner(&target)).await;
+    match result {
+        Ok(outcome) => outcome,
+        Err(_) => VerifyOutcome::Unreachable {
+            message: String::from("MCP endpoint timed out during reachability check"),
+        },
+    }
+}
+
+async fn ping_mcp_inner(target: &ResolvedMcpHttp) -> VerifyOutcome {
+    let Ok(client) = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    else {
+        return VerifyOutcome::Unreachable {
+            message: String::from("could not create the MCP probe HTTP client"),
+        };
+    };
+    let headers = match build_mcp_headers(target) {
+        Ok(headers) => headers,
+        Err(message) => return VerifyOutcome::Unreachable { message },
+    };
+
+    let mut version = MCP_MODERN_VERSION.to_owned();
+    let mut retried_version = false;
+    loop {
+        let resp = match send_discover(&client, &target.url, &headers, &version).await {
+            Ok(resp) => resp,
+            Err(err) => {
+                return VerifyOutcome::Unreachable {
+                    message: format!("could not reach MCP endpoint: {}", scrub_err(err, target)),
+                };
+            }
+        };
+        let status = resp.status().as_u16();
+        if (200..300).contains(&status) {
+            return classify_ping_2xx(resp, status, "server/discover", target).await;
+        }
+        if matches!(status, 401 | 403) {
+            return VerifyOutcome::InvalidCredentials {
+                http_status: status,
+                message: format!("MCP endpoint rejected credentials (HTTP {status})"),
+            };
+        }
+        if status == 429 {
+            return VerifyOutcome::ValidRateLimited {
+                message: String::from(
+                    "Endpoint answered (HTTP 429 rate-limited). Tools not checked.",
+                ),
+            };
+        }
+        if status != 400 {
+            return VerifyOutcome::Unreachable {
+                message: format!("MCP endpoint returned HTTP {status}"),
+            };
+        }
+        let body = read_bounded_body(resp).await.unwrap_or_default();
+        if let Some(modern_err) = parse_modern_error(&body) {
+            if modern_err.code == -32022
+                && !retried_version
+                && let Some(next) = pick_supported_version(&modern_err.supported, &version)
+            {
+                version = next;
+                retried_version = true;
+                continue;
+            }
+            return VerifyOutcome::Unreachable {
+                message: format!(
+                    "MCP server rejected probe (JSON-RPC error {})",
+                    modern_err.code
+                ),
+            };
+        }
+        return ping_legacy_initialize(&client, target, &headers).await;
+    }
+}
+
+async fn ping_legacy_initialize(
+    client: &Client,
+    target: &ResolvedMcpHttp,
+    base_headers: &HeaderMap,
+) -> VerifyOutcome {
+    let payload = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": MCP_LEGACY_VERSION,
+            "capabilities": {},
+            "clientInfo": { "name": "Runvil", "version": env!("CARGO_PKG_VERSION") }
+        }
+    });
+    let resp = match client
+        .post(&target.url)
+        .headers(base_headers.clone())
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .json(&payload)
+        .send()
+        .await
+    {
+        Ok(resp) => resp,
+        Err(err) => {
+            return VerifyOutcome::Unreachable {
+                message: format!("could not reach MCP endpoint: {}", scrub_err(err, target)),
+            };
+        }
+    };
+    let status = resp.status().as_u16();
+    let session_id = resp
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let outcome = if (200..300).contains(&status) {
+        classify_ping_2xx(resp, status, "initialize", target).await
+    } else if matches!(status, 401 | 403) {
+        VerifyOutcome::InvalidCredentials {
+            http_status: status,
+            message: format!("MCP endpoint rejected credentials (HTTP {status})"),
+        }
+    } else if status == 429 {
+        VerifyOutcome::ValidRateLimited {
+            message: String::from("Endpoint answered (HTTP 429 rate-limited). Tools not checked."),
+        }
+    } else {
+        VerifyOutcome::Unreachable {
+            message: format!("MCP endpoint returned HTTP {status} during legacy fallback"),
+        }
+    };
+    if let Some(sid) = session_id {
+        let _ = tokio::time::timeout(
+            MCP_CLEANUP_DEADLINE,
+            client
+                .delete(&target.url)
+                .headers(base_headers.clone())
+                .header("Mcp-Session-Id", sid)
+                .send(),
+        )
+        .await;
+    }
+    outcome
+}
+
+async fn send_discover(
+    client: &Client,
+    url: &str,
+    base_headers: &HeaderMap,
+    version: &str,
+) -> Result<reqwest::Response, reqwest::Error> {
+    let payload = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "server/discover",
+        "params": {
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": version,
+                "io.modelcontextprotocol/clientCapabilities": {},
+                "io.modelcontextprotocol/clientInfo": {
+                    "name": "Runvil",
+                    "version": env!("CARGO_PKG_VERSION")
+                }
+            }
+        }
+    });
+    client
+        .post(url)
+        .headers(base_headers.clone())
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .header("MCP-Protocol-Version", version)
+        .header("Mcp-Method", "server/discover")
+        .json(&payload)
+        .send()
+        .await
+}
+
+async fn classify_ping_2xx(
+    resp: reqwest::Response,
+    status: u16,
+    method: &str,
+    target: &ResolvedMcpHttp,
+) -> VerifyOutcome {
+    let body = read_bounded_body(resp).await.unwrap_or_default();
+    if let Some((code, msg)) = parse_jsonrpc_error(&body) {
+        let suffix = msg
+            .map(|m| {
+                let scrubbed = scrub_text(&m, target);
+                let bounded: String = scrubbed.chars().take(160).collect();
+                format!(": {bounded}")
+            })
+            .unwrap_or_default();
+        return VerifyOutcome::Unreachable {
+            message: scrub_text(
+                &format!(
+                    "MCP endpoint returned JSON-RPC error {code} (HTTP {status}, {method}){suffix}"
+                ),
+                target,
+            ),
+        };
+    }
+    VerifyOutcome::Valid {
+        message: format!("Endpoint answered. Tools not checked. (HTTP {status}, {method})"),
+    }
+}
+
+struct ModernError {
+    code: i64,
+    supported: Vec<String>,
+}
+
+fn parse_modern_error(body: &[u8]) -> Option<ModernError> {
+    let value: Value = parse_json_or_sse(body)?;
+    let err = value.get("error")?;
+    let code = err.get("code")?.as_i64()?;
+    let recognized = (-32099..=-32000).contains(&code) || code == -32601;
+    if !recognized {
+        return None;
+    }
+    let supported = err
+        .get("data")
+        .and_then(|d| d.get("supported"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    Some(ModernError { code, supported })
+}
+
+fn parse_jsonrpc_error(body: &[u8]) -> Option<(i64, Option<String>)> {
+    let value: Value = parse_json_or_sse(body)?;
+    let err = value.get("error")?;
+    let code = err.get("code")?.as_i64()?;
+    let message = err
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Some((code, message))
+}
+
+fn parse_json_or_sse(body: &[u8]) -> Option<Value> {
+    if let Ok(value) = serde_json::from_slice::<Value>(body) {
+        return Some(value);
+    }
+    let text = std::str::from_utf8(body).ok()?;
+    for line in text.lines() {
+        if let Some(data) = line.strip_prefix("data:")
+            && let Ok(value) = serde_json::from_str::<Value>(data.trim())
+        {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn pick_supported_version(supported: &[String], current: &str) -> Option<String> {
+    supported
+        .iter()
+        .find(|v| v.as_str() != current && v.as_str() == MCP_MODERN_VERSION)
+        .cloned()
+}
+
+fn build_mcp_headers(target: &ResolvedMcpHttp) -> Result<HeaderMap, String> {
+    let mut headers = HeaderMap::new();
+    for (k, v) in &target.headers {
+        let name = HeaderName::from_bytes(k.as_bytes())
+            .map_err(|_| format!("invalid MCP header name `{k}`"))?;
+        let mut value = HeaderValue::from_str(v.expose_secret())
+            .map_err(|_| format!("invalid MCP header value for `{k}`"))?;
+        value.set_sensitive(true);
+        headers.insert(name, value);
+    }
+    Ok(headers)
+}
+
+async fn read_bounded_body(mut resp: reqwest::Response) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        let remaining = MAX_PING_BODY_BYTES.saturating_sub(out.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = chunk.len().min(remaining);
+        out.extend_from_slice(&chunk[..take]);
+        if out.len() >= MAX_PING_BODY_BYTES {
+            break;
+        }
+    }
+    Some(out)
+}
+
+fn scrub_err(err: reqwest::Error, target: &ResolvedMcpHttp) -> String {
+    scrub_text(&err.without_url().to_string(), target)
+}
+
+fn scrub_text(text: &str, target: &ResolvedMcpHttp) -> String {
+    let mut out = text.replace(&target.url, "[URL]");
+    for secret in target.headers.values() {
+        let raw = secret.expose_secret();
+        if !raw.is_empty() {
+            out = out.replace(raw, "[REDACTED]");
+            if let Some((_, token)) = raw.split_once(' ')
+                && !token.is_empty()
+            {
+                out = out.replace(token, "[REDACTED]");
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::{VerifyOutcome, outcome_from_models_result};
@@ -416,5 +747,158 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    async fn serve_ping_seq(
+        replies: Vec<(
+            &'static str,
+            &'static str,
+            &'static str,
+            Option<&'static str>,
+        )>,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_clone = std::sync::Arc::clone(&seen);
+        let task = tokio::spawn(async move {
+            for (status, ctype, body, sid) in replies {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0_u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap();
+                seen_clone
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let sid_hdr = sid
+                    .map(|s| format!("Mcp-Session-Id: {s}\r\n"))
+                    .unwrap_or_default();
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\n{sid_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+        (url, seen, task)
+    }
+
+    fn ping_target(url: String) -> super::ResolvedMcpHttp {
+        super::ResolvedMcpHttp {
+            url,
+            headers: std::collections::BTreeMap::from([(
+                String::from("Authorization"),
+                runvil_types::SecretString::new("Bearer tok-secret").unwrap(),
+            )]),
+            warnings: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn ping_mcp_http_handles_modern_discover_and_errors() {
+        let (url, seen, task) = serve_ping_seq(vec![(
+            "200 OK",
+            "application/json",
+            r#"{"jsonrpc":"2.0","id":1,"result":{"resultType":"complete"}}"#,
+            None,
+        )])
+        .await;
+        let out = super::ping_mcp_http(ping_target(url)).await;
+        assert!(out.is_valid());
+        assert!(
+            matches!(out, VerifyOutcome::Valid { ref message } if message.contains("Tools not checked"))
+        );
+        let first_req = seen.lock().unwrap()[0].clone();
+        assert!(
+            first_req.contains("mcp-method: server/discover")
+                || first_req.contains("Mcp-Method: server/discover")
+        );
+        assert!(first_req.contains("2026-07-28"));
+        task.await.unwrap();
+
+        let (url, seen, task) = serve_ping_seq(vec![(
+            "400 Bad Request",
+            "application/json",
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32020,"message":"Header mismatch"}}"#,
+            None,
+        )])
+        .await;
+        let out = super::ping_mcp_http(ping_target(url)).await;
+        assert!(
+            matches!(out, VerifyOutcome::Unreachable { ref message } if message.contains("-32020"))
+        );
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        task.await.unwrap();
+
+        let (url, _seen, task) = serve_ping_seq(vec![(
+            "200 OK",
+            "application/json",
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"Invalid params tok-secret"}}"#,
+            None,
+        )])
+        .await;
+        let out = super::ping_mcp_http(ping_target(url)).await;
+        assert!(matches!(
+            out,
+            VerifyOutcome::Unreachable { ref message }
+                if message.contains("-32602")
+                    && message.contains("Invalid params")
+                    && !message.contains("tok-secret")
+        ));
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ping_mcp_http_falls_back_to_legacy_and_scrubs_secrets() {
+        let (url, seen, task) = serve_ping_seq(vec![
+            ("400 Bad Request", "text/plain", "legacy only", None),
+            (
+                "200 OK",
+                "application/json",
+                r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25"}}"#,
+                Some("sess-42"),
+            ),
+            ("200 OK", "text/plain", "", None),
+        ])
+        .await;
+        let out = super::ping_mcp_http(ping_target(url)).await;
+        assert!(
+            matches!(out, VerifyOutcome::Valid { ref message } if message.contains("initialize"))
+        );
+        let reqs = seen.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 3);
+        assert!(reqs[1].contains("\"method\":\"initialize\""));
+        assert!(reqs[2].starts_with("DELETE /mcp HTTP/1.1"));
+        assert!(
+            reqs[2]
+                .to_ascii_lowercase()
+                .contains("mcp-session-id: sess-42")
+        );
+        task.await.unwrap();
+
+        let (url, _seen, task) = serve_ping_seq(vec![(
+            "401 Unauthorized",
+            "text/plain",
+            "Bearer tok-secret rejected",
+            None,
+        )])
+        .await;
+        let out = super::ping_mcp_http(ping_target(url)).await;
+        assert!(matches!(
+            out,
+            VerifyOutcome::InvalidCredentials {
+                http_status: 401,
+                ..
+            }
+        ));
+        assert!(!format!("{out:?}").contains("tok-secret"));
+        task.await.unwrap();
     }
 }

@@ -21,22 +21,89 @@ class ConsoleTest(unittest.TestCase):
         self.page = browser.new_page()
         self.page.set_default_timeout(3000)
         self.providers = [self.provider("alpha")]
+        self.mcp_servers = []
+        self.config_usage = {"used_bytes": 120, "limit_bytes": 2560}
+        self.done_requests = 0
+        self.page.add_init_script("window.close = () => {};")
         self.page.route("**/*", self.respond)
         self.page.goto("http://console.test/")
 
     def respond(self, route):
-        if route.request.url.endswith("/api/status"):
-            route.fulfill(json={"providers": self.providers, "roles": {}, "focus": "alpha"})
-        elif route.request.url.endswith("/api/custom-endpoints"):
+        url = route.request.url
+        if url.endswith("/api/status"):
+            route.fulfill(json={"providers": self.providers, "roles": {}, "focus": "alpha",
+                                "storage_label": "Memory", "config_usage": self.config_usage,
+                                "mcp_servers": self.mcp_servers, "mcp_override_active": False})
+        elif url.endswith("/api/done"):
+            self.done_requests += 1
+            route.fulfill(json={"ok": True})
+        elif url.endswith("/api/credentials/alpha"):
+            route.fulfill(json={"status": self.providers[0], "stored_in": "Memory"})
+        elif url.endswith("/api/roles"):
+            route.fulfill(json={"roles": route.request.post_data_json["updates"]})
+        elif url.endswith("/api/custom-endpoints"):
             provider = self.provider(route.request.post_data_json["id"])
             self.providers.append(provider)
             route.fulfill(json={"status": provider})
-        elif route.request.url.endswith("/api/models"):
+        elif url.endswith("/api/models"):
             route.fulfill(json={"providers": [
                 {"display_name": "Example", "error": "Unavailable"}
             ]})
-        elif route.request.url == "http://console.test/":
+        elif url.endswith("/api/mcp-servers/verify"):
+            route.fulfill(json={"outcome": {"status": "valid", "message": "Endpoint answered. Tools not checked."}, "warnings": []})
+        elif "/api/mcp-servers" in url:
+            if route.request.method == "POST":
+                body = route.request.post_data_json
+                srv = {"name": body["name"], "spec": {k: v for k, v in body.items() if k not in ("name", "headers", "env")},
+                       "secret_hints": {}, "source": "memory", "saved_for_other_target": False, "warnings": []}
+                if body["transport"] == "remote":
+                    srv["spec"]["header_keys"] = [h["key"] for h in body.get("headers", [])]
+                    srv["secret_hints"] = {h["key"]: "••••" for h in body.get("headers", []) if h.get("value")}
+                else:
+                    srv["spec"]["env_keys"] = [e["key"] for e in body.get("env", [])]
+                self.mcp_servers.append(srv)
+                route.fulfill(json={"stored_in": "Memory", "settings_stored_in": "Memory", "server": srv})
+            elif route.request.method == "PATCH":
+                name = url.split("name=")[1]
+                srv = next(s for s in self.mcp_servers if s["name"] == name)
+                srv["spec"]["enabled"] = route.request.post_data_json["enabled"]
+                route.fulfill(json={"stored_in": "Memory", "server": srv})
+            elif route.request.method == "DELETE":
+                name = url.split("name=")[1]
+                self.mcp_servers = [s for s in self.mcp_servers if s["name"] != name]
+                route.fulfill(json={"removed": True})
+            else:
+                route.fulfill(json={"override_active": False, "servers": self.mcp_servers})
+        elif "/api/mcp-registry" in url:
+            route.fulfill(json={
+                "entries": [{
+                    "name": "ai.example/github",
+                    "title": "Example GitHub",
+                    "description": "Search repositories",
+                    "version": "1.0.0",
+                    "choices": [{
+                        "kind": "remote",
+                        "label": "Streamable HTTP",
+                        "detail": "https://api.example.test/mcp",
+                        "draft": {
+                            "suggested_name": "github",
+                            "transport": "remote",
+                            "url": "https://api.example.test/mcp",
+                            "args": [],
+                            "inputs": [{"key": "Authorization", "is_required": True, "is_secret": True}],
+                            "requires_manual_review": False,
+                        }
+                    }]
+                }],
+                "next_cursor": None,
+                "skipped": 0,
+            })
+        elif url == "http://console.test/":
             route.fulfill(path=Path(__file__).parents[1] / "src/ui.html")
+        elif url == "http://console.test/mcp.js":
+            route.fulfill(content_type="text/javascript", path=Path(__file__).parents[1] / "src/mcp.js")
+        elif url == "http://console.test/registry.js":
+            route.fulfill(content_type="text/javascript", path=Path(__file__).parents[1] / "src/registry.js")
         else:
             route.abort()
 
@@ -54,12 +121,118 @@ class ConsoleTest(unittest.TestCase):
     def test_server_focus(self):
         self.assert_focused("alpha")
 
-    def create_endpoint(self, name="beta"):
+    def submit_endpoint(self, name):
         self.page.locator("#addCustomTopBtn").click()
         self.page.locator("#custId").fill(name)
         self.page.locator("#custUrl").fill("https://beta.test/v1")
         self.page.locator("#saveCustomBtn").click()
+
+    def create_endpoint(self, name="beta"):
+        self.submit_endpoint(name)
         self.assert_focused(name)
+
+    def hold_request(self, path):
+        held = []
+        self.page.route("**/api/" + path, held.append, times=1)
+        return held
+
+    def save_pair(self):
+        self.page.locator("#row-alpha .url-input").fill("https://alpha.test/v1")
+        self.page.locator("#row-alpha .key-input").fill("test-only")
+        self.page.get_by_role("button", name="Save", exact=True).click()
+
+    def click_done_while_saving(self, selector="#doneTopBtn"):
+        self.page.locator(selector).click()
+        for button in ["#doneTopBtn", "#doneSidebarBtn"]:
+            expect(self.page.locator(button)).to_be_disabled()
+        self.assertEqual(self.done_requests, 0)
+
+    def assert_closed(self):
+        expect(self.page.locator("body")).to_contain_text("Console closed.")
+        self.assertEqual(self.done_requests, 1)
+
+    def test_immediate_done_waits_for_save_and_refresh(self):
+        self.assert_focused("alpha")
+        save = self.hold_request("credentials/alpha")
+        status = self.hold_request("status")
+        self.save_pair()
+        self.click_done_while_saving()
+        self.assertEqual(save[0].request.post_data_json, {
+            "value": "test-only", "base_url": "https://alpha.test/v1", "verify": True,
+        })
+        with self.page.expect_request("**/api/status"):
+            self.respond(save[0])
+        expect(self.page.locator("#doneTopBtn")).to_be_disabled()
+        self.assertEqual(self.done_requests, 0)
+        self.respond(status[0])
+        self.assert_closed()
+
+    def test_done_waits_for_roles_after_another_save(self):
+        save = self.hold_request("credentials/alpha")
+        roles = self.hold_request("roles")
+        self.save_pair()
+        self.page.locator('#navList [data-filter="roles"]').click()
+        self.page.locator(".row-top .chip").wait_for()
+        self.page.locator(".row-controls input").first.fill("alpha/test")
+        self.page.get_by_role("button", name="Save Roles").click()
+        self.click_done_while_saving("#doneSidebarBtn")
+        self.respond(save[0])
+        expect(self.page.locator("#toastStack")).to_contain_text("Saved Alpha")
+        expect(self.page.locator(".row-controls input").first).to_have_value("alpha/test")
+        self.assertEqual(self.done_requests, 0)
+        self.respond(roles[0])
+        self.assert_closed()
+
+    def test_done_waits_for_custom_endpoint_after_modal_dismissal(self):
+        custom = self.hold_request("custom-endpoints")
+        self.submit_endpoint("beta")
+        self.page.locator("#cancelCustomBtn").click()
+        self.click_done_while_saving()
+        self.respond(custom[0])
+        self.assert_closed()
+
+    def test_failed_save_keeps_drafts_and_allows_retry(self):
+        save = self.hold_request("credentials/alpha")
+        self.save_pair()
+        self.click_done_while_saving()
+        save[0].fulfill(status=400, json={"error": "Unable to store key"})
+        expect(self.page.locator("#toastStack")).to_contain_text("Unable to store key")
+        expect(self.page.locator("#doneTopBtn")).to_be_enabled()
+        expect(self.page.locator("#row-alpha .key-input")).to_have_value("test-only")
+        expect(self.page.locator("#row-alpha .url-input")).to_have_value("https://alpha.test/v1")
+        expect(self.page.locator(".toast--success")).to_have_count(0)
+        self.assertEqual(self.done_requests, 0)
+        self.page.locator("#row-alpha .key-input").press("Enter")
+        expect(self.page.locator(".toast--success")).to_contain_text("Saved Alpha")
+        self.page.locator("#doneTopBtn").click()
+        self.assert_closed()
+
+    def test_verification_error_before_done_requires_acknowledgment(self):
+        save = self.hold_request("credentials/alpha")
+        self.save_pair()
+        expect(self.page.locator("#row-alpha .key-input")).to_be_disabled()
+        save[0].fulfill(json={
+            "status": self.providers[0], "stored_in": "Memory",
+            "verify": {"status": "invalid_credentials", "message": "Key rejected"},
+        })
+        expect(self.page.locator("#toastStack")).to_contain_text("Key rejected")
+        self.page.locator("#doneTopBtn").click()
+        expect(self.page.locator("#toastStack")).to_contain_text("click Done again")
+        expect(self.page.locator(".toast--success")).to_have_count(0)
+        self.assertEqual(self.done_requests, 0)
+        self.page.locator("#doneTopBtn").click()
+        self.assert_closed()
+
+    def test_failed_done_keeps_console_open(self):
+        self.assert_focused("alpha")
+        self.page.route("**/api/done", lambda route: route.fulfill(
+            status=500, json={"error": "Shutdown failed"}), times=1)
+        self.page.locator("#doneSidebarBtn").click()
+        expect(self.page.locator(".toast--error")).to_have_text("Shutdown failed")
+        expect(self.page.locator("#doneTopBtn")).to_be_enabled()
+        expect(self.page.locator("body")).not_to_contain_text("Credentials saved")
+        self.page.locator("#doneTopBtn").click()
+        self.assert_closed()
 
     def test_provider_id_matching_object_property(self):
         self.create_endpoint("constructor")
@@ -69,12 +242,12 @@ class ConsoleTest(unittest.TestCase):
 
     def test_custom_focus_from_filtered_roles(self):
         self.page.locator("#searchInput").fill("alpha")
-        self.page.locator('[data-filter="roles"]').click()
+        self.page.locator('#navList [data-filter="roles"]').click()
         self.page.locator(".row-top .chip").wait_for()
         self.create_endpoint()
 
     def test_role_and_discovery_headers(self):
-        self.page.locator('[data-filter="roles"]').click()
+        self.page.locator('#navList [data-filter="roles"]').click()
         self.page.locator(".row-top .chip").wait_for()
         for selector in [".row-top", ".row-identity"]:
             headers = self.page.locator(selector)
@@ -85,6 +258,54 @@ class ConsoleTest(unittest.TestCase):
                     return [display, alignItems];
                 }""")
                 self.assertEqual(layout, ["flex", "center"])
+
+    def test_config_usage_thresholds(self):
+        cases = [
+            (0, "config-usage--ok"),
+            (1279, "config-usage--ok"),
+            (1280, "config-usage--warn"),
+            (2303, "config-usage--warn"),
+            (2304, "config-usage--crit"),
+            (2560, "config-usage--crit"),
+            (3000, "config-usage--crit"),
+        ]
+        for used, expected_cls in cases:
+            self.config_usage = {"used_bytes": used, "limit_bytes": 2560}
+            self.page.goto("http://console.test/")
+            badge = self.page.locator("#configUsage")
+            expect(badge).to_contain_text(f"{used:,} / 2,560 bytes")
+            self.assertIn(expected_cls, badge.get_attribute("class"))
+
+    def test_registry_review_cancel_and_save_flow(self):
+        self.page.locator('#navList [data-filter="registry"]').click()
+        self.page.locator("#registrySearchInput").fill("github")
+        self.page.get_by_role("button", name="Search", exact=True).click()
+        review_btn = self.page.get_by_role("button", name="Review & Add", exact=True)
+        expect(review_btn).to_be_visible()
+        review_btn.click()
+        expect(self.page.locator("#mcpModal")).to_be_visible()
+        self.page.locator("#cancelMcpBtn").click()
+        expect(self.page.locator("#mcpModal")).to_be_hidden()
+        expect(review_btn).to_be_focused()
+        review_btn.click()
+        self.page.locator("#testMcpBtn").click()
+        expect(self.page.locator("#mcpModalProbe")).to_contain_text("Tools not checked")
+        self.page.locator("#saveMcpBtn").click()
+        expect(self.page.locator("#sectionHeading")).to_have_text("MCP Servers")
+        expect(self.page.locator('[data-mcp-name="github"]')).to_be_visible()
+        # Disable keeps row visible with Disabled label.
+        self.page.get_by_role("button", name="Disable", exact=True).click()
+        expect(self.page.locator('[data-mcp-name="github"]')).to_contain_text("Disabled")
+        # Delete removes row.
+        self.page.get_by_role("button", name="Delete", exact=True).click()
+        expect(self.page.locator('[data-mcp-name="github"]')).to_have_count(0)
+
+    def test_compact_nav_visible_below_760px(self):
+        self.page.set_viewport_size({"width": 640, "height": 800})
+        expect(self.page.locator("#compactNav")).to_be_visible()
+        expect(self.page.locator("#compactConfigUsage")).to_be_visible()
+        self.page.locator('#compactNav [data-filter="mcp"]').click()
+        expect(self.page.locator("#sectionHeading")).to_have_text("MCP Servers")
 
 
 @unittest.skipUnless(os.environ.get("RUNVIL_CONSOLE_BIN"), "requires a local Agent build")

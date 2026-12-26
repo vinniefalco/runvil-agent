@@ -10,6 +10,7 @@ plugin-lexical = { path = "../runvil-core/crates/plugin-lexical" }
 runvil = { path = "../runvil-core/crates-harness/runvil" }
 runvil-journal = { path = "../runvil-core/crates/runvil-journal" }
 runvil-keys = { path = "../runvil-core/crates-client/runvil-keys" }
+runvil-mcp-registry = { path = "../runvil-core/crates-client/runvil-mcp-registry" }
 runvil-types = { path = "../runvil-core/crates/runvil-types" }
 
 [patch."https://github.com/cppalliance/runvil-plugin-rag"]

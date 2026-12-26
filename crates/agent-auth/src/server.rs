@@ -1,6 +1,9 @@
 //! Local `127.0.0.1` HTTP/1.1 console server and direct OpenRouter PKCE login
 //! listener.
 
+mod mcp;
+mod registry;
+
 use std::collections::BTreeMap;
 use std::io;
 use std::net::SocketAddr;
@@ -12,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
+use tokio::task::JoinSet;
 use tokio::time;
 use url::Url;
 
@@ -20,15 +24,19 @@ use crate::error::io_error;
 use crate::pkce::{PkceSession, constant_time_str_eq};
 use crate::random;
 use crate::verify::{ProviderModels, VerifyOutcome, discover_models, verify_credential};
-use crate::{CredentialStatus, CredentialStore, Dialect, Provider, StorageKind, find_provider};
+use crate::{
+    ConfigUsage, CredentialStatus, CredentialStore, Dialect, McpServerStatus, Provider,
+    StorageKind, find_provider,
+};
 
 const UI_HTML: &str = include_str!("ui.html");
+const MCP_JS: &str = include_str!("mcp.js");
+const REGISTRY_JS: &str = include_str!("registry.js");
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 32 * 1024;
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_mins(15);
-const CSP_HEADER: &str =
-    "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'";
+const CSP_HEADER: &str = "default-src 'none'; style-src 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'";
 
 /// Configuration options for [`run_console`].
 #[derive(Debug, Clone)]
@@ -64,7 +72,6 @@ pub(crate) struct ConsoleHandle {
     #[cfg(test)]
     session_token: String,
     url: String,
-    #[cfg(test)]
     shutdown_tx: watch::Sender<bool>,
     join: tokio::task::JoinHandle<()>,
 }
@@ -84,14 +91,9 @@ impl ConsoleHandle {
         &self.url
     }
 
-    #[cfg(test)]
-    pub(crate) async fn shutdown(self) {
+    async fn shutdown(self) -> Result<(), tokio::task::JoinError> {
         let _ = self.shutdown_tx.send(true);
-        let _ = self.join.await;
-    }
-
-    pub(crate) async fn wait(self) {
-        let _ = self.join.await;
+        self.join.await
     }
 }
 
@@ -103,6 +105,7 @@ struct ServerState {
     focus: Option<String>,
     oauth_authorize_override: Option<String>,
     oauth_token_override: Option<String>,
+    registry_origin: Option<Url>,
     pkce: Arc<Mutex<Option<PkceSession>>>,
     shutdown_tx: watch::Sender<bool>,
 }
@@ -129,6 +132,9 @@ struct StatusPayload {
     focus: Option<String>,
     providers: Vec<CredentialStatus>,
     roles: BTreeMap<String, String>,
+    config_usage: Option<ConfigUsage>,
+    mcp_servers: Vec<McpServerStatus>,
+    mcp_override_active: bool,
 }
 
 #[derive(Deserialize)]
@@ -232,6 +238,7 @@ pub(crate) async fn start_console(
         focus,
         oauth_authorize_override: options.oauth_authorize_override,
         oauth_token_override: options.oauth_token_override,
+        registry_origin: None,
         pkce: Arc::new(Mutex::new(None)),
         shutdown_tx: shutdown_tx.clone(),
     };
@@ -249,7 +256,6 @@ pub(crate) async fn start_console(
         #[cfg(test)]
         session_token,
         url,
-        #[cfg(test)]
         shutdown_tx,
         join,
     })
@@ -259,20 +265,21 @@ pub(crate) async fn start_console(
 /// or `options.idle_timeout` elapses. Prints the clickable URL to `stderr`.
 ///
 /// # Errors
-/// Returns an error if the console cannot resolve its focus or start a session.
+/// Returns an error if the console cannot resolve its focus, start or finish a session.
 pub async fn run_console(store: CredentialStore, options: ConsoleOptions) -> Result<(), Error> {
-    let handle = start_console(store, options).await?;
+    let mut handle = start_console(store, options).await?;
     eprintln!("Runvil Credentials Console listening at:");
     eprintln!("  {}", handle.url());
     eprintln!("Press Ctrl+C or click Done in the browser when finished.");
 
     tokio::select! {
-        () = handle.wait() => Ok(()),
+        result = &mut handle.join => result,
         _ = tokio::signal::ctrl_c() => {
             eprintln!("\nClosing Runvil Credentials Console.");
-            Ok(())
+            handle.shutdown().await
         }
     }
+    .map_err(|_| Error::from_text(ErrorCode::Io, "credential console stopped unexpectedly"))
 }
 
 /// Runs a standalone 1-click OpenRouter OAuth PKCE browser login and stores the
@@ -387,32 +394,41 @@ async fn accept_loop(
     idle_timeout: Duration,
 ) {
     let mut deadline = Box::pin(time::sleep(idle_timeout));
+    let mut handlers = JoinSet::new();
     loop {
         tokio::select! {
-            changed = shutdown_rx.changed() => {
-                if changed.is_err() || *shutdown_rx.borrow() {
-                    break;
-                }
-            }
-            () = &mut deadline => {
-                break;
-            }
+            biased;
+            _ = shutdown_rx.changed() => break,
+            () = &mut deadline => break,
+            _ = handlers.join_next(), if !handlers.is_empty() => {}
             accepted = listener.accept() => {
                 let Ok((stream, _peer)) = accepted else {
                     break;
                 };
                 deadline.as_mut().reset(time::Instant::now() + idle_timeout);
-                let conn_state = state.clone();
-                tokio::spawn(async move {
-                    let _ = time::timeout(CONNECTION_TIMEOUT, handle_connection(stream, conn_state)).await;
-                });
+                let handler = handle_connection(stream, state.clone(), shutdown_rx.clone());
+                handlers.spawn(time::timeout(CONNECTION_TIMEOUT, handler));
             }
         }
     }
+    // Stop admitting work, including on browser preconnects, then finish dispatched
+    // requests before an interactive retry reads the store.
+    drop(listener);
+    let _ = state.shutdown_tx.send(true);
+    while handlers.join_next().await.is_some() {}
 }
 
-async fn handle_connection(mut stream: TcpStream, state: ServerState) -> io::Result<()> {
-    let Some(req) = read_http_request(&mut stream).await? else {
+async fn handle_connection(
+    mut stream: TcpStream,
+    state: ServerState,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> io::Result<()> {
+    let request = tokio::select! {
+        biased;
+        _ = shutdown_rx.changed() => return Ok(()),
+        request = read_http_request(&mut stream) => request?,
+    };
+    let Some(req) = request else {
         return Ok(());
     };
     let response = dispatch_request(&req, &state).await;
@@ -431,6 +447,12 @@ async fn dispatch_request(req: &RawRequest, state: &ServerState) -> HttpResponse
     if req.method == "GET" && path == "/" {
         return html_response(200, "OK", UI_HTML);
     }
+    if req.method == "GET" && path == "/mcp.js" {
+        return js_response(MCP_JS);
+    }
+    if req.method == "GET" && path == "/registry.js" {
+        return js_response(REGISTRY_JS);
+    }
     if req.method == "GET" && path == "/favicon.ico" {
         return HttpResponse {
             status: 204,
@@ -448,7 +470,7 @@ async fn dispatch_request(req: &RawRequest, state: &ServerState) -> HttpResponse
         return resp;
     }
 
-    dispatch_authenticated_api(req, path, state).await
+    dispatch_authenticated_api(req, &target_url, state).await
 }
 
 fn check_api_csrf(req: &RawRequest, state: &ServerState) -> Result<(), HttpResponse> {
@@ -472,24 +494,48 @@ fn check_api_csrf(req: &RawRequest, state: &ServerState) -> Result<(), HttpRespo
     Ok(())
 }
 
+async fn handle_status(state: &ServerState) -> HttpResponse {
+    let store = state.store.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let providers = store.list_status()?;
+        let roles = store.roles()?;
+        let config_usage = store.config_usage().ok();
+        let mcp_servers = store.mcp_servers().unwrap_or_default();
+        Ok::<_, Error>((providers, roles, config_usage, mcp_servers))
+    })
+    .await;
+    match result {
+        Ok(Ok((providers, roles, config_usage, mcp_servers))) => json_ok(&StatusPayload {
+            storage_kind: state.store.storage_kind(),
+            storage_label: state.store.storage_kind().label(),
+            focus: state.focus.clone(),
+            providers,
+            roles,
+            config_usage,
+            mcp_servers,
+            mcp_override_active: mcp::override_active(),
+        }),
+        Ok(Err(err)) => json_error(500, "Internal Server Error", &err.to_string()),
+        Err(_) => json_error(500, "Internal Server Error", "status read task failed"),
+    }
+}
+
 async fn dispatch_authenticated_api(
     req: &RawRequest,
-    path: &str,
+    target_url: &Url,
     state: &ServerState,
 ) -> HttpResponse {
+    let path = target_url.path();
     if req.method == "GET" && path == "/api/status" {
-        return match (state.store.list_status(), state.store.roles()) {
-            (Ok(providers), Ok(roles)) => json_ok(&StatusPayload {
-                storage_kind: state.store.storage_kind(),
-                storage_label: state.store.storage_kind().label(),
-                focus: state.focus.clone(),
-                providers,
-                roles,
-            }),
-            (Err(err), _) | (_, Err(err)) => {
-                json_error(500, "Internal Server Error", &err.to_string())
-            }
-        };
+        return handle_status(state).await;
+    }
+
+    if path == "/api/mcp-servers" || path == "/api/mcp-servers/verify" {
+        return mcp::handle_mcp_api(req, target_url, state).await;
+    }
+
+    if req.method == "GET" && path == "/api/mcp-registry" {
+        return registry::handle_registry_search(target_url, state).await;
     }
 
     if req.method == "GET" && path == "/api/models" {
@@ -613,11 +659,6 @@ async fn handle_put_credential(id: &str, body: &[u8], state: &ServerState) -> Ht
         .as_deref()
         .map(str::trim)
         .filter(|v| !v.is_empty());
-    if let Some(secret) = trimmed_val
-        && let Err(err) = runvil_keys::validate_secret(secret)
-    {
-        return json_error(400, "Bad Request", &err.message);
-    }
     if entry.kind == runvil_keys::ProviderKind::Asset
         && trimmed_val.is_some()
         && parsed.base_url.is_none()
@@ -627,24 +668,25 @@ async fn handle_put_credential(id: &str, body: &[u8], state: &ServerState) -> Ht
             Err(err) => return json_error(400, "Bad Request", &err.message),
         };
     }
-    let url_storage = if let Some(ref url_field) = parsed.base_url {
-        match provider.set_base_url(Some(url_field)) {
-            Ok(storage) => storage,
-            Err(err) => return json_error(400, "Bad Request", &err.message),
+    let saved = match (trimmed_val, parsed.base_url.as_deref()) {
+        (Some(secret), Some(url)) => provider
+            .set_key_and_base_url(secret, url)
+            .map(|(settings, key)| (settings, Some(key))),
+        (Some(secret), None) => provider.set_key(secret).map(|key| (None, Some(key))),
+        (None, Some(url)) => provider
+            .set_base_url(Some(url))
+            .map(|settings| (settings, None)),
+        (None, None) => {
+            return json_error(400, "Bad Request", "provide an API key or Base URL to save");
         }
-    } else {
-        None
     };
-    let (stored_kind, key_storage) = match trimmed_val {
-        Some(secret) => match provider.set_key(secret) {
-            Ok(kind) => (kind, Some(kind)),
-            Err(err) => return json_error(400, "Bad Request", &err.to_string()),
-        },
-        None if parsed.base_url.is_some() => {
-            (url_storage.unwrap_or(state.store.storage_kind()), None)
-        }
-        None => return json_error(400, "Bad Request", "provide an API key or Base URL to save"),
+    let (url_storage, key_storage) = match saved {
+        Ok(locations) => locations,
+        Err(err) => return json_error(400, "Bad Request", &err.message),
     };
+    let stored_kind = key_storage
+        .or(url_storage)
+        .unwrap_or_else(|| state.store.storage_kind());
     // A URL-only edit never authorizes sending a retained Hub token.
     let stored =
         if parsed.verify && trimmed_val.is_none() && entry.kind != runvil_keys::ProviderKind::Asset
@@ -911,6 +953,16 @@ fn html_response(status: u16, reason: &'static str, html: &str) -> HttpResponse 
     }
 }
 
+fn js_response(script: &str) -> HttpResponse {
+    HttpResponse {
+        status: 200,
+        reason: "OK",
+        content_type: "text/javascript; charset=utf-8",
+        extra_headers: Vec::new(),
+        body: script.as_bytes().to_vec(),
+    }
+}
+
 fn json_ok<T: Serialize>(payload: &T) -> HttpResponse {
     let bytes = serde_json::to_vec(payload).unwrap_or_else(|_| b"{}".to_vec());
     HttpResponse {
@@ -1046,7 +1098,8 @@ mod tests {
     use reqwest::Client;
     use serde_json::Value;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-    use tokio::net::TcpListener;
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::time::timeout;
     use url::Url;
 
     use super::{ConsoleOptions, saved_response, start_console};
@@ -1194,6 +1247,7 @@ mod tests {
             focus: None,
             oauth_authorize_override: None,
             oauth_token_override: None,
+            registry_origin: None,
             pkce: Arc::new(Mutex::new(None)),
             shutdown_tx,
         };
@@ -1203,6 +1257,89 @@ mod tests {
         let payload: Value = serde_json::from_slice(&response.body).unwrap();
         assert_eq!(payload["status"], "valid");
         probe.await.unwrap();
+    }
+
+    enum Stop {
+        Done,
+        Idle,
+        Interrupt,
+    }
+
+    #[tokio::test]
+    async fn shutdown_drains_dispatched_saves_but_closes_idle_connections() {
+        for stop in [Stop::Done, Stop::Idle, Stop::Interrupt] {
+            timeout(Duration::from_secs(5), shutdown_during_save(stop))
+                .await
+                .expect("shutdown must not wait for the connection timeout");
+        }
+    }
+
+    async fn shutdown_during_save(stop: Stop) {
+        let hub = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/hub", hub.local_addr().unwrap());
+        let store = CredentialStore::in_memory();
+        let label = store.storage_kind().label();
+        let handle = start_console(
+            store,
+            ConsoleOptions {
+                open_browser: false,
+                idle_timeout: if matches!(stop, Stop::Idle) {
+                    Duration::from_millis(500)
+                } else {
+                    Duration::from_secs(30)
+                },
+                ..ConsoleOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        let addr = handle.addr();
+        let mut idle = TcpStream::connect(addr).await.unwrap();
+        let client = Client::builder().no_proxy().build().unwrap();
+        let save = tokio::spawn(
+            client
+                .put(format!("http://{addr}/api/credentials/huggingface"))
+                .header("X-Runvil-Token", handle.session_token())
+                .json(&serde_json::json!({
+                    "value": "hf_test_only", "base_url": url, "verify": true,
+                }))
+                .send(),
+        );
+        // Hold verification open after the paired edit has reached storage.
+        let (mut probe, _) = hub.accept().await.unwrap();
+        let request = super::read_http_request(&mut probe).await.unwrap().unwrap();
+        assert_eq!(request.target, "/hub/api/whoami-v2");
+        assert_eq!(request.headers["authorization"], "Bearer hf_test_only");
+        if matches!(stop, Stop::Done) {
+            let done = client
+                .post(format!("http://{addr}/api/done"))
+                .header("X-Runvil-Token", handle.session_token())
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(done.json::<Value>().await.unwrap()["ok"], true);
+        }
+        let closed = tokio::spawn(async move {
+            match stop {
+                Stop::Interrupt => handle.shutdown().await,
+                Stop::Done | Stop::Idle => handle.join.await,
+            }
+        });
+        assert_eq!(idle.read(&mut [0]).await.unwrap(), 0);
+        assert!(TcpStream::connect(addr).await.is_err());
+        assert!(!closed.is_finished(), "the save is still in progress");
+        super::write_http_response(
+            &mut probe,
+            &super::json_ok(&serde_json::json!({"name":"ok"})),
+        )
+        .await
+        .unwrap();
+        let response = save.await.unwrap().unwrap();
+        let result: Value = response.json().await.unwrap();
+        assert_eq!(result["verify"]["status"], "valid");
+        assert_eq!(result["key_stored_in"], label);
+        assert_eq!(result["settings_stored_in"], label);
+        closed.await.unwrap().unwrap();
     }
 
     #[tokio::test]
@@ -1289,7 +1426,7 @@ mod tests {
             .expect("delete brave");
         assert_eq!(del_res.status().as_u16(), 200);
 
-        handle.shutdown().await;
+        handle.shutdown().await.unwrap();
     }
 
     #[tokio::test]
@@ -1387,6 +1524,101 @@ mod tests {
             Some("sk-or-v1-minted-pkce-secret-9999")
         );
 
-        handle.shutdown().await;
+        handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn console_mcp_crud_toggle_verify_and_config_usage_round_trip() {
+        let store = CredentialStore::in_memory();
+        let handle = start_console(
+            store.clone(),
+            ConsoleOptions {
+                open_browser: false,
+                idle_timeout: Duration::from_secs(30),
+                ..ConsoleOptions::default()
+            },
+        )
+        .await
+        .expect("start console");
+        let base = format!("http://127.0.0.1:{}", handle.addr().port());
+        let token = handle.session_token().to_owned();
+        let client = Client::builder().no_proxy().build().unwrap();
+
+        // Create remote HTTP server with secret header; never echoed in status.
+        let secret = "Bearer super-secret-mcp-token-xyz";
+        let created: Value = client
+            .post(format!("{base}/api/mcp-servers"))
+            .header("X-Runvil-Token", &token)
+            .json(&serde_json::json!({
+                "name": "my/api server",
+                "transport": "remote",
+                "url": "https://example.test/mcp/",
+                "headers": [{ "key": "Authorization", "value": secret }]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(created["server"]["name"], "my/api server");
+        assert!(created["server"]["spec"]["enabled"].as_bool().unwrap());
+
+        let status_raw = client
+            .get(format!("{base}/api/status"))
+            .header("X-Runvil-Token", &token)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(!status_raw.contains("super-secret-mcp-token-xyz"));
+        let status: Value = serde_json::from_str(&status_raw).unwrap();
+        assert!(status["config_usage"]["used_bytes"].as_u64().unwrap() > 0);
+        assert_eq!(status["config_usage"]["limit_bytes"], 2560);
+
+        // Verify refuses retained header when URL changes (trailing slash counts).
+        let bad_verify = client
+            .post(format!("{base}/api/mcp-servers/verify"))
+            .header("X-Runvil-Token", &token)
+            .json(&serde_json::json!({
+                "name": "my/api server",
+                "url": "https://example.test/mcp",
+                "headers": [{ "key": "Authorization", "value": null }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_verify.status().as_u16(), 400);
+
+        // Toggle disabled via PATCH preserves secret account.
+        let toggled: Value = client
+            .patch(format!("{base}/api/mcp-servers?name=my%2Fapi%20server"))
+            .header("X-Runvil-Token", &token)
+            .json(&serde_json::json!({ "enabled": false }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(!toggled["server"]["spec"]["enabled"].as_bool().unwrap());
+        assert!(toggled["server"]["secret_hints"]["Authorization"].is_string());
+
+        // Delete removes definition and secrets.
+        let del: Value = client
+            .delete(format!("{base}/api/mcp-servers?name=my%2Fapi%20server"))
+            .header("X-Runvil-Token", &token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(del["removed"], true);
+        assert!(store.mcp_servers().unwrap().is_empty());
+
+        handle.shutdown().await.unwrap();
     }
 }
