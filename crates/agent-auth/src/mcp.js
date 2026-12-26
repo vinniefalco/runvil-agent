@@ -728,9 +728,10 @@ function buildEditorFields({ draft, isCreate, existingNames, onMutate, onClearPr
     };
     renderRows();
 
+    const addFooter = el('div', 'mcp-kv-footer');
     const addBtn = el(
       'button',
-      'button button-outline',
+      'button button-outline mcp-kv-add',
       draft.transport === 'remote' ? '+ Add header' : '+ Add variable',
     );
     addBtn.type = 'button';
@@ -749,7 +750,8 @@ function buildEditorFields({ draft, isCreate, existingNames, onMutate, onClearPr
       inputs.item(inputs.length - 1)?.focus();
       onMutate();
     });
-    kvSection.append(addBtn);
+    addFooter.append(addBtn);
+    kvSection.append(addFooter);
     bodyHost.append(kvSection);
   };
 
@@ -1316,6 +1318,23 @@ export function createMcpController(ctx) {
     row.dataset.mcpName = server.name;
 
     const summary = el('div', 'row-summary mcp-summary');
+    summary.setAttribute('role', 'button');
+    summary.tabIndex = 0;
+    summary.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+    const toggleRow = () => {
+      expandedName = isOpen ? null : server.name;
+      if (!isOpen && !drafts.has(server.name)) {
+        drafts.set(server.name, cloneServerDraft(server));
+      }
+      ctx.render();
+    };
+    summary.addEventListener('click', toggleRow);
+    summary.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        toggleRow();
+      }
+    });
     const led = el('span', desc.led);
     const title = el('span', 'prov-title', server.name);
     const targetPreview = el(
@@ -1329,17 +1348,7 @@ export function createMcpController(ctx) {
       server.spec.transport === 'remote' ? 'HTTP' : 'stdio',
     );
     const stateChip = el('span', desc.chip, desc.label);
-    const toggleBtn = el('button', 'button button-ghost row-toggle', isOpen ? 'Close ▴' : 'Configure ▾');
-    toggleBtn.type = 'button';
-    toggleBtn.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
-    toggleBtn.addEventListener('click', () => {
-      expandedName = isOpen ? null : server.name;
-      if (!isOpen && !drafts.has(server.name)) {
-        drafts.set(server.name, cloneServerDraft(server));
-      }
-      ctx.render();
-    });
-    summary.append(led, title, targetPreview, kindChip, stateChip, toggleBtn);
+    summary.append(led, title, targetPreview, kindChip, stateChip);
     row.append(summary);
 
     if (!isOpen) {

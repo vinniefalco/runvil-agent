@@ -393,7 +393,7 @@ html, body {
 
 .row-summary {
   display: grid;
-  grid-template-columns: 14px minmax(140px, 185px) minmax(0, 1fr) 108px 104px 86px;
+  grid-template-columns: 14px minmax(140px, 185px) minmax(0, 1fr) 108px 104px;
   align-items: center;
   gap: 10px;
   padding: 11px 16px;
@@ -405,13 +405,6 @@ html, body {
 .provider-row.is-open .row-summary { background: rgba(255, 255, 255, 0.035); }
 .row-summary .chip { width: 100%; justify-content: center; }
 .slot-hidden { visibility: hidden; pointer-events: none; }
-.row-toggle {
-  text-align: right;
-  font-size: var(--font-size-xs);
-  color: var(--cursor-text-secondary);
-  white-space: nowrap;
-}
-.row-summary:hover .row-toggle { color: var(--cursor-text-primary); }
 
 .row-drawer {
   padding: 12px 16px 14px 40px;
@@ -425,7 +418,7 @@ html, body {
   margin-bottom: 12px;
 }
 @media (max-width: 720px) {
-  .row-summary { grid-template-columns: 14px 1fr auto auto; }
+  .row-summary { grid-template-columns: 14px 1fr auto; }
   .row-summary .prov-env, .row-summary .chip-mono { display: none; }
   .drawer-grid { grid-template-columns: 1fr; }
 }
@@ -852,7 +845,7 @@ html, body {
   color: var(--cursor-text-tertiary);
 }
 .mcp-summary {
-  grid-template-columns: 14px minmax(110px, 160px) minmax(0, 1fr) 64px 112px 92px;
+  grid-template-columns: 14px minmax(110px, 160px) minmax(0, 1fr) 64px 112px;
 }
 .mcp-target-preview {
   overflow: hidden;
@@ -930,13 +923,26 @@ html, body {
 }
 .mcp-kv-row {
   display: grid;
-  grid-template-columns: minmax(110px, 160px) minmax(0, 1fr) auto;
+  grid-template-columns: minmax(110px, 160px) minmax(0, 1fr) 124px;
   gap: 6px;
   align-items: center;
 }
 .mcp-kv-key { min-width: 0; }
 .mcp-kv-val { min-width: 0; }
-.mcp-kv-rm { height: var(--height-sm); }
+.mcp-kv-rm {
+  height: var(--height-sm);
+  width: 124px;
+  justify-content: center;
+}
+.mcp-kv-footer {
+  display: flex;
+  justify-content: flex-end;
+}
+.mcp-kv-add {
+  width: 124px;
+  justify-content: center;
+  white-space: nowrap;
+}
 .mcp-feedback {
   font-size: var(--font-size-xs);
   padding: 6px 10px;
@@ -1156,9 +1162,10 @@ html, body {
   .sidebar { display: none; }
   .compact-nav { display: flex; }
   .main { padding: 16px; }
-  .mcp-summary { grid-template-columns: 14px minmax(0, 1fr) auto auto; }
+  .mcp-summary { grid-template-columns: 14px minmax(0, 1fr) auto; }
   .mcp-summary .mcp-target-preview, .mcp-summary .chip:not(.chip--warn):not(.chip--bad) { display: none; }
   .mcp-kv-row { grid-template-columns: 1fr; }
+  .mcp-kv-rm { justify-self: end; }
   .toast-stack { bottom: 16px; }
 }
 @media (prefers-reduced-motion: reduce) {
@@ -1632,11 +1639,7 @@ html, body {
     srcChip.className = badge.cls;
     srcChip.textContent = badge.label;
 
-    const toggleLbl = document.createElement('span');
-    toggleLbl.className = 'row-toggle';
-    toggleLbl.textContent = isOpen ? 'Close \u25B4' : 'Configure \u25BE';
-
-    summary.append(led, title, envCode, hintChip, srcChip, toggleLbl);
+    summary.append(led, title, envCode, hintChip, srcChip);
     row.appendChild(summary);
 
     const probe = state.probes[p.id];

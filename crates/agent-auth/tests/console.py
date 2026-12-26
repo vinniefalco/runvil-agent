@@ -360,6 +360,24 @@ class ConsoleTest(unittest.TestCase):
         self.page.locator("#mcpPasteImportBtn").click()
         expect(self.page.locator('[data-mcp-name="local-tool"]')).to_be_visible()
 
+        # 4b. Only one row stays open, no Configure/Close text, Add header aligns under Remove, and row click toggles anywhere.
+        wg_row = self.page.locator('[data-mcp-name="wg21-papers"]')
+        lt_row = self.page.locator('[data-mcp-name="local-tool"]')
+        expect(wg_row.locator(".mcp-summary")).not_to_contain_text("Configure")
+        expect(wg_row.locator(".mcp-summary")).not_to_contain_text("Close")
+        expect(wg_row.locator(".row-drawer")).to_be_visible()
+        rm_box = wg_row.locator(".mcp-kv-rm").bounding_box()
+        add_box = wg_row.locator(".mcp-kv-add").bounding_box()
+        self.assertIsNotNone(rm_box)
+        self.assertIsNotNone(add_box)
+        self.assertAlmostEqual(rm_box["width"], add_box["width"], delta=1.5)
+        self.assertAlmostEqual(rm_box["x"], add_box["x"], delta=1.5)
+        lt_row.locator(".mcp-summary").click()
+        expect(lt_row.locator(".row-drawer")).to_be_visible()
+        expect(wg_row.locator(".row-drawer")).to_have_count(0)
+        lt_row.locator(".mcp-summary").click()
+        expect(lt_row.locator(".row-drawer")).to_have_count(0)
+
         # 5. Add MCP Server modal collapsible paste-to-fill populates fields in place.
         self.page.locator("#addMcpTopBtn").click()
         self.page.locator("#mcpModal .mcp-paste-summary").click()
