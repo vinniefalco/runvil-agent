@@ -1397,9 +1397,8 @@ export function createMcpController(ctx) {
     row.append(summary);
 
     if (!isOpen) {
-      if (probe || server.saved_for_other_target || server.target_error || (server.warnings ?? []).length > 0) {
-        const isErr = (probe && probe.status !== 'valid' && probe.status !== 'valid_rate_limited')
-          || (!probe && Boolean(server.target_error));
+      if (server.spec.enabled && (probe || server.saved_for_other_target || server.target_error || (server.warnings ?? []).length > 0)) {
+        const isErr = desc.chip.includes('chip--bad');
         const msg = el('div', `probe-msg ${isErr ? 'probe-msg--err' : 'probe-msg--warn'}`);
         msg.style.margin = '0 16px 10px 40px';
         msg.textContent = desc.text;
