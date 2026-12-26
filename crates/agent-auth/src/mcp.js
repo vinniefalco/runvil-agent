@@ -116,6 +116,254 @@ function blankDraft(prefill = null) {
   };
 }
 
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function stripCodeFence(text) {
+  let out = text.replace(/^\uFEFF/, '').trim();
+  if (out.startsWith('```') && out.endsWith('```')) {
+    const firstNewline = out.indexOf('\n');
+    if (firstNewline >= 0) {
+      out = out.slice(firstNewline + 1, -3).trim();
+    }
+  }
+  return out;
+}
+
+function stripTrailingCommas(text) {
+  let out = '';
+  let inString = false;
+  let escape = false;
+  let changed = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inString) {
+      out += ch;
+      if (escape) escape = false;
+      else if (ch === '\\') escape = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      continue;
+    }
+    if (ch === ',') {
+      let j = i + 1;
+      while (j < text.length && /\s/.test(text[j])) j += 1;
+      if (j >= text.length || text[j] === '}' || text[j] === ']') {
+        changed = true;
+        continue;
+      }
+    }
+    out += ch;
+  }
+  return { text: out, changed };
+}
+
+function unclosedBraceCount(text) {
+  let depth = 0;
+  let inString = false;
+  let escape = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inString) {
+      if (escape) escape = false;
+      else if (ch === '\\') escape = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') inString = true;
+    else if (ch === '{') depth += 1;
+    else if (ch === '}') depth -= 1;
+  }
+  return depth;
+}
+
+function tryParseTolerantJson(raw) {
+  const unfenced = stripCodeFence(String(raw ?? ''));
+  if (!unfenced) {
+    return { error: 'Paste JSON for one or more MCP servers first.' };
+  }
+  const stripped = stripTrailingCommas(unfenced);
+  const candidates = [{ text: stripped.text, repaired: stripped.changed }];
+  const addCandidate = (wrapped) => {
+    const clean = stripTrailingCommas(wrapped);
+    if (!candidates.some((c) => c.text === clean.text)) {
+      candidates.push({ text: clean.text, repaired: true });
+    }
+  };
+  addCandidate(`{${unfenced}}`);
+  addCandidate(`{${unfenced}`);
+  addCandidate(`${unfenced}}`);
+  const depth = unclosedBraceCount(stripped.text);
+  if (depth === 1 || depth === 2) {
+    addCandidate(`${unfenced}${'}'.repeat(depth)}`);
+  }
+  for (const candidate of candidates) {
+    try {
+      const value = JSON.parse(candidate.text);
+      if (!isPlainObject(value)) {
+        return { error: 'Expected a JSON object with MCP server configuration.' };
+      }
+      return { value, repaired: candidate.repaired };
+    } catch {
+      // Try next tolerant wrapper.
+    }
+  }
+  return { error: 'Could not parse JSON. Check quotes, colons, and braces.' };
+}
+
+function normalizeStringMap(obj, label) {
+  if (obj === undefined || obj === null) return { rows: [], error: null };
+  if (!isPlainObject(obj)) {
+    return { rows: [], error: `"${label}" must be a JSON object.` };
+  }
+  const rows = [];
+  for (const [key, val] of Object.entries(obj)) {
+    if (typeof val !== 'string' && typeof val !== 'number' && typeof val !== 'boolean') {
+      return { rows: [], error: `"${label}" values must be strings.` };
+    }
+    rows.push({
+      key,
+      value: String(val),
+      hint: '',
+      revealed: false,
+      existing: false,
+      description: '',
+      isRequired: false,
+    });
+  }
+  return { rows, error: null };
+}
+
+function normalizeMcpEntry(rawName, spec) {
+  const name = String(rawName ?? '').trim();
+  if (!isPlainObject(spec)) {
+    return { name, draft: null, error: 'Entry must be a JSON object.', keys: [] };
+  }
+  if (typeof spec.type === 'string' && spec.type.trim().toLowerCase() === 'sse') {
+    return {
+      name,
+      draft: null,
+      error: 'Legacy SSE transport is not supported; use Streamable HTTP.',
+      keys: [],
+    };
+  }
+  const hasUrl = typeof spec.url === 'string';
+  const hasCmd = typeof spec.command === 'string';
+  if (hasUrl && hasCmd) {
+    return {
+      name,
+      draft: null,
+      error: 'Entry must specify either "url" or "command", not both.',
+      keys: [],
+    };
+  }
+  if (!hasUrl && !hasCmd) {
+    return {
+      name,
+      draft: null,
+      error: 'Entry must specify either a "url" or a "command".',
+      keys: [],
+    };
+  }
+  const enabled = typeof spec.enabled === 'boolean' ? spec.enabled : true;
+  if (hasUrl) {
+    const mapped = normalizeStringMap(spec.headers, 'headers');
+    if (mapped.error) return { name, draft: null, error: mapped.error, keys: [] };
+    const draft = {
+      originalName: null,
+      originalUrl: '',
+      name,
+      enabled,
+      transport: 'remote',
+      url: spec.url,
+      command: '',
+      argsText: '',
+      cwd: '',
+      requiresManualReview: false,
+      rows: mapped.rows,
+    };
+    const { errors } = localDraftIssues(draft, new Set(), Boolean(name));
+    return {
+      name,
+      draft,
+      error: errors.length > 0 ? errors.join(' ') : null,
+      keys: mapped.rows.map((r) => r.key.trim()).filter(Boolean),
+    };
+  }
+  if (spec.args !== undefined && spec.args !== null) {
+    if (!Array.isArray(spec.args) || spec.args.some((item) => typeof item !== 'string')) {
+      return { name, draft: null, error: '"args" must be an array of strings.', keys: [] };
+    }
+  }
+  if (spec.cwd !== undefined && spec.cwd !== null && typeof spec.cwd !== 'string') {
+    return { name, draft: null, error: '"cwd" must be a string.', keys: [] };
+  }
+  const mapped = normalizeStringMap(spec.env, 'env');
+  if (mapped.error) return { name, draft: null, error: mapped.error, keys: [] };
+  const draft = {
+    originalName: null,
+    originalUrl: '',
+    name,
+    enabled,
+    transport: 'local',
+    url: '',
+    command: spec.command,
+    argsText: (spec.args ?? []).join('\n'),
+    cwd: spec.cwd ?? '',
+    requiresManualReview: false,
+    rows: mapped.rows,
+  };
+  const { errors } = localDraftIssues(draft, new Set(), Boolean(name));
+  return {
+    name,
+    draft,
+    error: errors.length > 0 ? errors.join(' ') : null,
+    keys: mapped.rows.map((r) => r.key.trim()).filter(Boolean),
+  };
+}
+
+function parseMcpJson(raw) {
+  const parsed = tryParseTolerantJson(raw);
+  if (parsed.error) return { entries: [], repaired: false, error: parsed.error };
+  const root = parsed.value;
+  let pairs;
+  if (typeof root.url === 'string' || typeof root.command === 'string') {
+    pairs = [['', root]];
+  } else if (isPlainObject(root.mcpServers)) {
+    pairs = Object.entries(root.mcpServers);
+  } else if (isPlainObject(root.servers)) {
+    pairs = Object.entries(root.servers);
+  } else {
+    pairs = Object.entries(root);
+  }
+  if (pairs.length === 0) {
+    return { entries: [], repaired: parsed.repaired, error: 'No MCP server entries found in that JSON.' };
+  }
+  const entries = pairs.map(([name, spec]) => normalizeMcpEntry(name, spec));
+  return { entries, repaired: parsed.repaired, error: null };
+}
+
+function mergeDraftIntoExisting(server, pastedDraft) {
+  return {
+    originalName: server.name,
+    originalUrl: server.spec.transport === 'remote' ? server.spec.url : '',
+    name: server.name,
+    enabled: pastedDraft.enabled,
+    transport: pastedDraft.transport,
+    url: pastedDraft.url,
+    command: pastedDraft.command,
+    argsText: pastedDraft.argsText,
+    cwd: pastedDraft.cwd,
+    requiresManualReview: false,
+    rows: pastedDraft.rows.map((row) => ({ ...row })),
+  };
+}
+
 function splitArgsLines(text) {
   if (!text) return [];
   return text.split('\n').filter((line) => line.length > 0);
@@ -536,6 +784,11 @@ export function createMcpController(ctx) {
   let modalBusy = false;
   let modalReturnFocus = null;
   let modalReturnScroll = 0;
+  let pasteText = '';
+  let pasteError = '';
+  let pasteNotice = '';
+  let pasteItems = [];
+  let pasteBusy = false;
 
   const modal = document.getElementById('mcpModal');
   const modalBody = document.getElementById('mcpModalBody');
@@ -568,13 +821,13 @@ export function createMcpController(ctx) {
     modalReturnFocus = null;
   }
 
-  function openMcpEditor(prefill = null, returnFocusEl = null) {
+  function openDraftModal(draft, title, returnFocusEl = null) {
     modalReturnFocus = returnFocusEl ?? document.activeElement;
     modalReturnScroll = mainEl ? mainEl.scrollTop : 0;
-    modalDraft = blankDraft(prefill);
+    modalDraft = draft;
     modalProbe = null;
     modalProbeSeq += 1;
-    modalTitle.textContent = prefill ? 'Review & Add MCP Server' : 'Add MCP Server';
+    modalTitle.textContent = title;
     modalProbeMsg.hidden = true;
     modalBody.textContent = '';
 
@@ -585,25 +838,101 @@ export function createMcpController(ctx) {
       modalTestBtn.disabled = modalBusy || hasErrors || !canTestDraft(modalDraft, true);
     };
 
-    const editor = buildEditorFields({
-      draft: modalDraft,
-      isCreate: true,
-      existingNames: existingNames(),
-      onMutate: () => syncModalButtons(editor.getValidation()),
-      onClearProbe: () => {
-        modalProbe = null;
-        modalProbeSeq += 1;
-        modalProbeMsg.hidden = true;
-        if (modalBusy && modalTestBtn.textContent === 'Testing...') {
-          modalBusy = false;
-          modalTestBtn.textContent = 'Test';
-        }
-      },
+    const details = el('details', 'mcp-paste-details');
+    const summary = el('summary', 'mcp-paste-summary', 'Paste JSON to fill fields');
+    const inner = el('div', 'mcp-editor-fields');
+    inner.style.marginBottom = '0';
+    const area = el('textarea', 'mcp-textarea');
+    area.rows = 3;
+    area.spellcheck = false;
+    area.autocomplete = 'off';
+    area.placeholder = '"wg21-papers": { "url": "https://example.test/mcp", "headers": { "Authorization": "Bearer ..." } }';
+    const pasteFb = el('div', 'mcp-feedback mcp-feedback--err');
+    pasteFb.hidden = true;
+    const fillBtn = el('button', 'button button-outline', 'Fill fields');
+    fillBtn.type = 'button';
+
+    const editorHost = el('div');
+    let currentEditor = null;
+    const mountEditor = () => {
+      editorHost.textContent = '';
+      currentEditor = buildEditorFields({
+        draft: modalDraft,
+        isCreate: true,
+        existingNames: existingNames(),
+        onMutate: () => syncModalButtons(currentEditor.getValidation()),
+        onClearProbe: () => {
+          modalProbe = null;
+          modalProbeSeq += 1;
+          modalProbeMsg.hidden = true;
+          if (modalBusy && modalTestBtn.textContent === 'Testing...') {
+            modalBusy = false;
+            modalTestBtn.textContent = 'Test';
+          }
+        },
+      });
+      editorHost.append(currentEditor.element);
+      syncModalButtons(currentEditor.getValidation());
+    };
+
+    fillBtn.addEventListener('click', () => {
+      const result = parseMcpJson(area.value);
+      if (result.error) {
+        pasteFb.className = 'mcp-feedback mcp-feedback--err';
+        pasteFb.textContent = result.error;
+        pasteFb.hidden = false;
+        return;
+      }
+      if (result.entries.length > 1) {
+        pasteFb.className = 'mcp-feedback mcp-feedback--warn';
+        pasteFb.textContent = `Found ${result.entries.length} entries. Use Paste JSON on the MCP Servers tab to import multiple.`;
+        pasteFb.hidden = false;
+        return;
+      }
+      const entry = result.entries[0];
+      if (!entry.draft) {
+        pasteFb.className = 'mcp-feedback mcp-feedback--err';
+        pasteFb.textContent = entry.error || 'Could not read that MCP server entry.';
+        pasteFb.hidden = false;
+        return;
+      }
+      const next = entry.draft;
+      modalDraft.name = next.name || modalDraft.name;
+      modalDraft.enabled = next.enabled;
+      modalDraft.transport = next.transport;
+      modalDraft.url = next.url;
+      modalDraft.command = next.command;
+      modalDraft.argsText = next.argsText;
+      modalDraft.cwd = next.cwd;
+      modalDraft.rows = next.rows.map((r) => ({ ...r }));
+      modalProbe = null;
+      modalProbeSeq += 1;
+      modalProbeMsg.hidden = true;
+      if (modalBusy && modalTestBtn.textContent === 'Testing...') {
+        modalBusy = false;
+        modalTestBtn.textContent = 'Test';
+      }
+      details.open = false;
+      area.value = '';
+      pasteFb.hidden = true;
+      mountEditor();
+      (currentEditor.firstAttention ?? modalSaveBtn)?.focus();
     });
-    modalBody.append(editor.element);
-    syncModalButtons(editor.getValidation());
+
+    inner.append(area, fillBtn, pasteFb);
+    details.append(summary, inner);
+    modalBody.append(details, editorHost);
+    mountEditor();
     modal.hidden = false;
-    (editor.firstAttention ?? modalSaveBtn)?.focus();
+    (currentEditor.firstAttention ?? modalSaveBtn)?.focus();
+  }
+
+  function openMcpEditor(prefill = null, returnFocusEl = null) {
+    openDraftModal(
+      blankDraft(prefill),
+      prefill ? 'Review & Add MCP Server' : 'Add MCP Server',
+      returnFocusEl,
+    );
   }
 
   async function runVerify(draft, isCreate, seqBump, onDone) {
@@ -693,6 +1022,237 @@ export function createMcpController(ctx) {
     }
   });
 
+  function buildPasteCard(state) {
+    const card = el('div', 'glass-card mcp-paste-card');
+    const head = el('div', 'mcp-paste-head');
+    head.append(
+      el('span', 'mcp-paste-title', 'Paste JSON'),
+      el(
+        'span',
+        'mcp-paste-hint',
+        'Accepts mcp.json, "mcpServers", one entry, or multiple entries. Tolerates a missing outer brace or trailing comma.',
+      ),
+    );
+    const area = el('textarea', 'mcp-textarea');
+    area.id = 'mcpPasteInput';
+    area.rows = 3;
+    area.spellcheck = false;
+    area.autocomplete = 'off';
+    area.placeholder = '"wg21-papers": { "url": "https://example.test/mcp", "headers": { "Authorization": "Bearer ..." } },';
+    area.value = pasteText;
+    area.setAttribute('aria-label', 'Paste MCP server JSON');
+    area.addEventListener('input', () => {
+      pasteText = area.value;
+      pasteError = '';
+      clearBtn.hidden = !pasteText && pasteItems.length === 0 && !pasteError && !pasteNotice;
+    });
+
+    const actions = el('div', 'mcp-paste-actions');
+    const parseBtn = el('button', 'button button-outline', 'Fill from JSON');
+    parseBtn.type = 'button';
+    parseBtn.id = 'mcpPasteParseBtn';
+    parseBtn.disabled = pasteBusy;
+
+    const clearBtn = el('button', 'button button-ghost', 'Clear');
+    clearBtn.type = 'button';
+    clearBtn.id = 'mcpPasteClearBtn';
+    clearBtn.hidden = !pasteText && pasteItems.length === 0 && !pasteError && !pasteNotice;
+    clearBtn.disabled = pasteBusy;
+
+    clearBtn.addEventListener('click', () => {
+      pasteText = '';
+      pasteError = '';
+      pasteNotice = '';
+      pasteItems = [];
+      ctx.render();
+    });
+
+    parseBtn.addEventListener('click', () => {
+      const result = parseMcpJson(pasteText);
+      pasteError = '';
+      pasteNotice = '';
+      pasteItems = [];
+      if (result.error) {
+        pasteError = result.error;
+        ctx.render();
+        return;
+      }
+      const existingMap = new Map(state.mcpServers.map((s) => [s.name, s]));
+      if (result.entries.length === 1) {
+        const entry = result.entries[0];
+        if (!entry.draft) {
+          pasteError = entry.error || 'Could not read that MCP server entry.';
+          ctx.render();
+          return;
+        }
+        const repairedNote = result.repaired
+          ? ' Parsed with tolerance (ignored trailing comma or added missing brace).'
+          : '';
+        const match = entry.name ? existingMap.get(entry.name) : null;
+        if (match) {
+          drafts.set(match.name, mergeDraftIntoExisting(match, entry.draft));
+          expandedName = match.name;
+          pasteNotice = `Loaded pasted settings into "${match.name}". Review, test, and click Save.${repairedNote}`;
+          ctx.render();
+          return;
+        }
+        pasteNotice = repairedNote.trim();
+        ctx.render();
+        openDraftModal(
+          entry.draft,
+          entry.name ? `Review & Add "${entry.name}"` : 'Add MCP Server',
+          parseBtn,
+        );
+        return;
+      }
+      pasteItems = result.entries.map((entry) => {
+        const exists = Boolean(entry.name && existingMap.has(entry.name));
+        const missingName = !entry.name;
+        const invalidReason = entry.error || (missingName ? 'Missing server name.' : null);
+        return {
+          name: entry.name,
+          draft: entry.draft,
+          keys: entry.keys,
+          exists,
+          error: invalidReason,
+          selected: !invalidReason && !exists,
+        };
+      });
+      if (result.repaired) {
+        pasteNotice = 'Parsed with tolerance (ignored trailing comma or added missing brace).';
+      }
+      ctx.render();
+    });
+
+    actions.append(parseBtn, clearBtn);
+    card.append(head, area, actions);
+
+    if (pasteError) {
+      const errBox = el('div', 'mcp-feedback mcp-feedback--err', pasteError);
+      errBox.id = 'mcpPasteError';
+      card.append(errBox);
+    }
+    if (pasteNotice) {
+      const noteBox = el('div', 'mcp-feedback mcp-feedback--warn', pasteNotice);
+      noteBox.id = 'mcpPasteNotice';
+      card.append(noteBox);
+    }
+
+    if (pasteItems.length > 0) {
+      const list = el('div', 'mcp-paste-list');
+      list.id = 'mcpPastePreview';
+      const importBtn = el('button', 'button button-primary');
+      importBtn.type = 'button';
+      importBtn.id = 'mcpPasteImportBtn';
+
+      const syncImportLabel = () => {
+        const count = pasteItems.filter((item) => item.selected && !item.error).length;
+        importBtn.textContent = pasteBusy ? 'Importing...' : `Import selected (${count})`;
+        importBtn.disabled = pasteBusy || count === 0;
+      };
+
+      for (const item of pasteItems) {
+        const row = el('div', 'mcp-paste-row');
+        const chkWrap = el('label');
+        const chk = el('input');
+        chk.type = 'checkbox';
+        chk.checked = item.selected;
+        chk.disabled = pasteBusy || Boolean(item.error);
+        chk.addEventListener('change', () => {
+          item.selected = chk.checked;
+          syncImportLabel();
+        });
+        chkWrap.append(chk, el('span', '', item.name || '(unnamed)'));
+        const kind = item.draft
+          ? item.draft.transport === 'remote' ? 'HTTP' : 'stdio'
+          : '-';
+        const target = item.draft
+          ? item.draft.transport === 'remote' ? item.draft.url : item.draft.command
+          : '';
+        const metaParts = [];
+        if (target) metaParts.push(target);
+        if (item.keys.length > 0) metaParts.push(`keys: ${item.keys.join(', ')}`);
+        if (item.error) metaParts.push(item.error);
+        const statusChip = item.error
+          ? el('span', 'chip chip--bad', 'Invalid')
+          : item.exists
+            ? el('span', 'chip chip--warn', 'Update')
+            : el('span', 'chip', 'New');
+        if (item.error) statusChip.title = item.error;
+        row.append(
+          chkWrap,
+          el('span', 'chip', kind),
+          el('span', 'mcp-paste-meta', metaParts.join(' · ')),
+          statusChip,
+        );
+        list.append(row);
+      }
+
+      importBtn.addEventListener('click', () => {
+        const selected = pasteItems.filter((item) => item.selected && !item.error);
+        if (selected.length === 0 || pasteBusy) return;
+        ctx.trackSave('mcp:paste-import', async () => {
+          pasteBusy = true;
+          pasteError = '';
+          pasteNotice = '';
+          ctx.render();
+          let imported = 0;
+          const failed = [];
+          const failedItems = new Set();
+          try {
+            for (const item of selected) {
+              try {
+                if (item.exists) {
+                  await ctx.api(`/api/mcp-servers?name=${encodeURIComponent(item.name)}`, {
+                    method: 'PUT',
+                    body: JSON.stringify(toPayload(item.draft, false)),
+                  });
+                } else {
+                  await ctx.api('/api/mcp-servers', {
+                    method: 'POST',
+                    body: JSON.stringify(toPayload(item.draft, true)),
+                  });
+                }
+                imported += 1;
+                drafts.delete(item.name);
+                probes.delete(item.name);
+              } catch (err) {
+                const msg = err instanceof Error ? err.message : String(err);
+                failed.push(`${item.name}: ${msg}`);
+                failedItems.add(item);
+                item.error = msg;
+                item.selected = false;
+              }
+            }
+            await ctx.refreshStatus();
+            const selectedSet = new Set(selected);
+            pasteItems = pasteItems.filter(
+              (item) => !selectedSet.has(item) || failedItems.has(item),
+            );
+            if (failed.length === 0) {
+              if (pasteItems.length === 0) pasteText = '';
+              ctx.showToast(`Imported ${imported} MCP server(s).`, 'success');
+            } else {
+              pasteError = `Imported ${imported}, failed ${failed.length}. ${failed.join(' ')}`;
+              ctx.showToast(`Imported ${imported}, failed ${failed.length}.`, 'error');
+            }
+          } finally {
+            pasteBusy = false;
+            ctx.render();
+          }
+        });
+      });
+
+      syncImportLabel();
+      const importActions = el('div', 'mcp-paste-actions');
+      importActions.append(importBtn);
+      list.append(importActions);
+      card.append(list);
+    }
+
+    return card;
+  }
+
   function renderMcpView(root) {
     const state = ctx.getState();
     if (state.mcpOverrideActive) {
@@ -709,7 +1269,7 @@ export function createMcpController(ctx) {
       'mcp-note',
       'Saved MCP servers apply on the next CLI launch or daemon restart. Disabled entries keep their settings and secrets. Automatic ~/.runvil/mcp.json loading is disabled; point RUNVIL_MCP_CONFIG at an existing file to keep using it.',
     );
-    root.append(note);
+    root.append(note, buildPasteCard(state));
 
     const query = (state.query ?? '').toLowerCase();
     const items = state.mcpServers.filter((srv) => {

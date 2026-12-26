@@ -63,6 +63,17 @@ class ConsoleTest(unittest.TestCase):
                     srv["spec"]["env_keys"] = [e["key"] for e in body.get("env", [])]
                 self.mcp_servers.append(srv)
                 route.fulfill(json={"stored_in": "Memory", "settings_stored_in": "Memory", "server": srv})
+            elif route.request.method == "PUT":
+                name = url.split("name=")[1]
+                body = route.request.post_data_json
+                srv = next(s for s in self.mcp_servers if s["name"] == name)
+                srv["spec"] = {k: v for k, v in body.items() if k not in ("headers", "env")}
+                if body["transport"] == "remote":
+                    srv["spec"]["header_keys"] = [h["key"] for h in body.get("headers", [])]
+                    srv["secret_hints"] = {h["key"]: "••••" for h in body.get("headers", []) if h.get("value")}
+                else:
+                    srv["spec"]["env_keys"] = [e["key"] for e in body.get("env", [])]
+                route.fulfill(json={"stored_in": "Memory", "settings_stored_in": "Memory", "server": srv})
             elif route.request.method == "PATCH":
                 name = url.split("name=")[1]
                 srv = next(s for s in self.mcp_servers if s["name"] == name)
@@ -306,6 +317,56 @@ class ConsoleTest(unittest.TestCase):
         expect(self.page.locator("#compactConfigUsage")).to_be_visible()
         self.page.locator('#compactNav [data-filter="mcp"]').click()
         expect(self.page.locator("#sectionHeading")).to_have_text("MCP Servers")
+
+    def test_paste_json_single_tolerant_and_multi_import(self):
+        self.page.locator('button.nav-item[data-filter="mcp"]').click()
+        expect(self.page.locator("#sectionHeading")).to_have_text("MCP Servers")
+        paste = self.page.locator("#mcpPasteInput")
+
+        # 1. Invalid JSON reports an error without echoing secrets.
+        paste.fill('{not valid: "Bearer super-secret-xyz"')
+        self.page.locator("#mcpPasteParseBtn").click()
+        expect(self.page.locator("#mcpPasteError")).to_be_visible()
+        self.assertNotIn("super-secret-xyz", self.page.locator("#mcpPasteError").inner_text())
+
+        # 2. Single entry missing outer braces and with trailing commas opens prefilled modal.
+        paste.fill('"wg21-papers": {\n  "url": "https://wg21.org/mailing/mcp",\n  "headers": {\n    "Authorization": "Bearer tok-abc",\n  },\n},')
+        self.page.locator("#mcpPasteParseBtn").click()
+        expect(self.page.locator("#mcpModal")).to_be_visible()
+        expect(self.page.locator("#mcpModalTitle")).to_contain_text("wg21-papers")
+        expect(self.page.locator("#mcpModal .mcp-kv-key")).to_have_value("Authorization")
+        self.page.locator("#saveMcpBtn").click()
+        expect(self.page.locator('[data-mcp-name="wg21-papers"]')).to_be_visible()
+
+        # 3. Single entry matching an existing server opens its drawer with pasted values.
+        paste.fill('{"wg21-papers": {"url": "https://wg21.org/mailing/mcp/", "headers": {"Authorization": "Bearer tok-new"}}}')
+        self.page.locator("#mcpPasteParseBtn").click()
+        row = self.page.locator('[data-mcp-name="wg21-papers"]')
+        expect(row.locator('input[type="url"]')).to_have_value("https://wg21.org/mailing/mcp/")
+        row.get_by_role("button", name="Save", exact=True).click()
+        expect(self.page.locator('[data-mcp-name="wg21-papers"]')).to_contain_text("https://wg21.org/mailing/mcp/")
+
+        # 4. Multi-entry mcp.json previews keys only (no secret values), skips existing by default, and imports new.
+        paste.fill('{"mcpServers": {"wg21-papers": {"url": "https://wg21.org/mailing/mcp/"}, "local-tool": {"command": "tool.exe", "args": ["--stdio",], "env": {"API_KEY": "secret-val-99",},},}}')
+        self.page.locator("#mcpPasteParseBtn").click()
+        preview = self.page.locator("#mcpPastePreview")
+        expect(preview).to_be_visible()
+        expect(preview).to_contain_text("wg21-papers")
+        expect(preview).to_contain_text("Update")
+        expect(preview).to_contain_text("local-tool")
+        expect(preview).to_contain_text("API_KEY")
+        self.assertNotIn("secret-val-99", preview.inner_text())
+        expect(self.page.locator("#mcpPasteImportBtn")).to_have_text("Import selected (1)")
+        self.page.locator("#mcpPasteImportBtn").click()
+        expect(self.page.locator('[data-mcp-name="local-tool"]')).to_be_visible()
+
+        # 5. Add MCP Server modal collapsible paste-to-fill populates fields in place.
+        self.page.locator("#addMcpTopBtn").click()
+        self.page.locator("#mcpModal .mcp-paste-summary").click()
+        self.page.locator("#mcpModal .mcp-paste-details textarea").fill('"docs": {"url": "https://docs.example.test/mcp",}')
+        self.page.locator("#mcpModal .mcp-paste-details").get_by_role("button", name="Fill fields").click()
+        expect(self.page.locator("#mcpModal input.plain-input")).to_have_value("docs")
+        expect(self.page.locator('#mcpModal input[type="url"]')).to_have_value("https://docs.example.test/mcp")
 
 
 @unittest.skipUnless(os.environ.get("RUNVIL_CONSOLE_BIN"), "requires a local Agent build")

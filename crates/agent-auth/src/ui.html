@@ -950,6 +950,75 @@ html, body {
   color: var(--cursor-yellow);
   background: color-mix(in srgb, var(--cursor-yellow) 10%, transparent);
 }
+.mcp-paste-card {
+  padding: 12px 14px;
+  margin-bottom: var(--space-4);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.mcp-paste-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.mcp-paste-title {
+  font-size: var(--font-size-sm);
+  font-weight: var(--font-weight-medium);
+  color: var(--cursor-text-primary);
+}
+.mcp-paste-hint {
+  font-size: var(--font-size-xs);
+  color: var(--cursor-text-tertiary);
+}
+.mcp-paste-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.mcp-paste-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 4px;
+  border-top: 1px solid var(--cursor-stroke-tertiary);
+}
+.mcp-paste-row {
+  display: grid;
+  grid-template-columns: minmax(110px, 180px) 58px minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: center;
+  font-size: var(--font-size-xs);
+}
+.mcp-paste-row label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+.mcp-paste-meta {
+  color: var(--cursor-text-tertiary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mcp-paste-details {
+  border: 1px solid var(--cursor-stroke-tertiary);
+  border-radius: var(--radius-lg);
+  padding: 8px 10px;
+  margin-bottom: 12px;
+}
+.mcp-paste-summary {
+  font-size: var(--font-size-xs);
+  color: var(--cursor-text-secondary);
+  cursor: pointer;
+}
+.mcp-paste-details[open] .mcp-paste-summary {
+  margin-bottom: 8px;
+}
 .registry-search-bar {
   display: flex;
   gap: var(--space-2);
@@ -1051,7 +1120,7 @@ html, body {
   pointer-events: none;
 }
 .toast {
-  pointer-events: auto;
+  pointer-events: none;
   display: flex;
   align-items: flex-start;
   gap: var(--space-2);
