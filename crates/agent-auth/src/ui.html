@@ -1026,7 +1026,7 @@ html, body {
   }
 
   function isConfigured(p) {
-    return p.source !== 'unset';
+    return p.source !== 'unset' || (p.kind === 'model' && p.explicit_url);
   }
 
   function sourceBadge(p) {
@@ -1335,8 +1335,9 @@ html, body {
       const keyDirty = Boolean((state.drafts[p.id] || '').trim());
       const urlDirty = state.urlDrafts[p.id] !== undefined
         && state.urlDrafts[p.id].trim() !== p.effective_base_url;
+      const canSaveDefaultLocal = p.kind === 'model' && !p.explicit_url && p.category === 'local' && !hub;
       const missingHubUrl = hub && keyDirty && !urlIn.value.trim();
-      const dirty = keyDirty || urlDirty;
+      const dirty = keyDirty || urlDirty || canSaveDefaultLocal;
       saveBtn.disabled = busy || missingHubUrl || !dirty;
       saveBtn.className = 'button ' + (dirty ? 'button-primary' : 'button-save-idle');
       testBtn.disabled = busy || missingHubUrl || (!keyDirty && (!isConfigured(p) || (hub && urlDirty)));
@@ -1415,14 +1416,26 @@ html, body {
 
   async function saveRoles() {
     try {
+      const updates = {};
+      for (const role of Object.keys(Object.assign({}, state.roles, state.roleDrafts))) {
+        const before = (state.roles[role] || '').trim();
+        const after = (state.roleDrafts[role] || '').trim();
+        if (before !== after) {
+          updates[role] = after || null;
+        }
+      }
+      if (Object.keys(updates).length === 0) {
+        showToast('No role changes to save.', 'info');
+        return;
+      }
       const res = await api('/api/roles', {
         method: 'PUT',
-        body: JSON.stringify({ roles: state.roleDrafts })
+        body: JSON.stringify({ updates })
       });
       state.roles = res.roles || {};
       state.roleDrafts = Object.assign({}, state.roles);
       render();
-      showToast(`Saved role bindings to ${state.storageLabel} (dictionary-compressed keyring blob).`, 'success');
+      showToast(`Saved role bindings to ${state.storageLabel}.`, 'success');
     } catch (err) {
       showToast(err.message, 'error');
     }
@@ -1576,7 +1589,11 @@ html, body {
 
   async function saveKey(id) {
     const raw = (state.drafts[id] || '').trim();
-    const urlDraft = state.urlDrafts[id];
+    const provider = state.providers.find(p => p.id === id);
+    const canSaveDefaultLocal = provider?.kind === 'model' && !provider.explicit_url && provider.category === 'local';
+    const urlDraft = state.urlDrafts[id] !== undefined
+      ? state.urlDrafts[id]
+      : (canSaveDefaultLocal ? provider.effective_base_url : undefined);
     if (!raw && urlDraft === undefined) {
       showToast('Paste an API key or edit Base URL before clicking Save.', 'error');
       return;
@@ -1587,8 +1604,7 @@ html, body {
       const payload = { verify: Boolean(raw) };
       if (raw) payload.value = raw;
       if (urlDraft !== undefined) payload.base_url = urlDraft;
-      const provider = state.providers.find(p => p.id === id);
-      if (raw && provider?.key_env === 'HF_TOKEN' && urlDraft === undefined) {
+      if (raw && provider?.kind === 'asset' && urlDraft === undefined) {
         payload.base_url = provider.effective_base_url;
       }
       const res = await api(`/api/credentials/${encodeURIComponent(id)}`, {

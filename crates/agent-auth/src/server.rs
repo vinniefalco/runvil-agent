@@ -20,9 +20,7 @@ use crate::error::io_error;
 use crate::pkce::{PkceSession, constant_time_str_eq};
 use crate::random;
 use crate::verify::{ProviderModels, VerifyOutcome, discover_models, verify_credential};
-use crate::{
-    CredentialStatus, CredentialStore, CustomDialect, ProviderEntry, StorageKind, find_provider,
-};
+use crate::{CredentialStatus, CredentialStore, Dialect, Provider, StorageKind, find_provider};
 
 const UI_HTML: &str = include_str!("ui.html");
 const MAX_HEADER_BYTES: usize = 16 * 1024;
@@ -135,7 +133,10 @@ struct StatusPayload {
 
 #[derive(Deserialize)]
 struct RolesUpdateRequest {
-    roles: BTreeMap<String, String>,
+    #[serde(default)]
+    roles: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    updates: Option<BTreeMap<String, Option<String>>>,
 }
 
 #[derive(Serialize)]
@@ -160,7 +161,7 @@ struct CreateCustomRequest {
     display_name: String,
     base_url: String,
     #[serde(default)]
-    dialect: CustomDialect,
+    dialect: Dialect,
     #[serde(default)]
     value: Option<String>,
     #[serde(default)]
@@ -207,7 +208,7 @@ pub(crate) async fn start_console(
     let session_token = random::session_token()?;
 
     let focus = match options.focus.as_deref() {
-        Some(raw) if !raw.trim().is_empty() => Some(store.lookup_provider(raw)?.0.id),
+        Some(raw) if !raw.trim().is_empty() => Some(store.provider(raw)?.entry().id.clone()),
         _ => None,
     };
 
@@ -498,7 +499,21 @@ async fn dispatch_authenticated_api(
         let Ok(parsed) = serde_json::from_slice::<RolesUpdateRequest>(&req.body) else {
             return json_error(400, "Bad Request", "malformed roles JSON");
         };
-        if let Err(err) = state.store.replace_roles(&parsed.roles) {
+        let result = if let Some(updates) = parsed.updates {
+            let mut typed = Vec::with_capacity(updates.len());
+            for (name, value) in &updates {
+                match crate::parse_role(name) {
+                    Ok(role) => typed.push((role, value.as_deref())),
+                    Err(err) => return json_error(400, "Bad Request", &err.to_string()),
+                }
+            }
+            state.store.update_roles(typed)
+        } else if let Some(roles) = parsed.roles {
+            state.store.replace_roles(&roles)
+        } else {
+            return json_error(400, "Bad Request", "provide `updates` or `roles`");
+        };
+        if let Err(err) = result {
             return json_error(400, "Bad Request", &err.to_string());
         }
         return match state.store.roles() {
@@ -542,34 +557,48 @@ async fn handle_create_custom(body: &[u8], state: &ServerState) -> HttpResponse 
     let Ok(parsed) = serde_json::from_slice::<CreateCustomRequest>(body) else {
         return json_error(400, "Bad Request", "malformed custom endpoint JSON");
     };
-    let entry = match state.store.upsert_custom_endpoint(
+    let saved = match state.store.upsert_custom_endpoint(
         &parsed.id,
         &parsed.display_name,
         &parsed.base_url,
         parsed.dialect,
         parsed.value.as_deref(),
     ) {
-        Ok(entry) => entry,
+        Ok(saved) => saved,
         Err(err) => return json_error(400, "Bad Request", &err.to_string()),
+    };
+    let provider = match state.store.provider(&saved.entry.key_env) {
+        Ok(provider) => provider,
+        Err(err) => return json_error(500, "Internal Server Error", &err.to_string()),
     };
     let key = parsed
         .value
         .filter(|v| parsed.verify && !v.trim().is_empty());
+    let stored_kind = saved.key_storage.unwrap_or(saved.settings_storage);
     saved_response(
-        &state.store,
-        &entry,
-        true,
-        state.store.storage_kind(),
+        &provider,
+        stored_kind,
         key.as_deref(),
-        Some(&entry.base_url),
+        Some(&saved.entry.base_url),
     )
     .await
 }
 
 async fn handle_put_credential(id: &str, body: &[u8], state: &ServerState) -> HttpResponse {
-    let Ok((entry, is_custom)) = state.store.lookup_provider(id) else {
-        return json_error(404, "Not Found", "unknown provider");
+    let provider = match state.store.provider(id) {
+        Ok(provider) => provider,
+        Err(err)
+            if err
+                .facts
+                .get(&runvil_types::ErrorFact::Reason)
+                .and_then(serde_json::Value::as_str)
+                == Some("unknown_provider") =>
+        {
+            return json_error(404, "Not Found", "unknown provider");
+        }
+        Err(err) => return json_error(500, "Internal Server Error", &err.to_string()),
     };
+    let entry = provider.entry();
     let Ok(mut parsed) = serde_json::from_slice::<SaveRequest>(body) else {
         return json_error(400, "Bad Request", "expected JSON object");
     };
@@ -583,55 +612,54 @@ async fn handle_put_credential(id: &str, body: &[u8], state: &ServerState) -> Ht
     {
         return json_error(400, "Bad Request", &err.message);
     }
-    if entry.key_env == "HF_TOKEN" && trimmed_val.is_some() && parsed.base_url.is_none() {
-        parsed.base_url = match state.store.effective_base_url(&entry) {
-            Ok(url) => Some(url),
+    if entry.kind == runvil_keys::ProviderKind::Asset
+        && trimmed_val.is_some()
+        && parsed.base_url.is_none()
+    {
+        parsed.base_url = match provider.resolve() {
+            Ok(resolved) => Some(resolved.base_url.into()),
             Err(err) => return json_error(400, "Bad Request", &err.message),
         };
     }
-    if let Some(ref url_field) = parsed.base_url
-        && let Err(err) = state.store.set_base_url(&entry.id, Some(url_field))
-    {
-        return json_error(400, "Bad Request", &err.message);
-    }
-    let stored_kind = match trimmed_val {
-        Some(secret) => match state.store.set(&entry.id, secret) {
-            Ok(kind) => kind,
-            Err(err) => return json_error(400, "Bad Request", &err.to_string()),
-        },
-        None if parsed.base_url.is_some() => state.store.storage_kind(),
-        None => return json_error(400, "Bad Request", "provide an API key or Base URL to save"),
-    };
-    // A URL-only edit never authorizes sending a retained Hub token.
-    let stored = if parsed.verify && trimmed_val.is_none() && entry.key_env != "HF_TOKEN" {
-        match state.store.resolve_entry(&entry) {
-            Ok(value) => value.map(|(secret, _)| secret),
-            Err(err) => return json_error(500, "Internal Server Error", &err.to_string()),
+    let url_storage = if let Some(ref url_field) = parsed.base_url {
+        match provider.set_base_url(Some(url_field)) {
+            Ok(storage) => storage,
+            Err(err) => return json_error(400, "Bad Request", &err.message),
         }
     } else {
         None
     };
+    let stored_kind = match trimmed_val {
+        Some(secret) => match provider.set_key(secret) {
+            Ok(kind) => kind,
+            Err(err) => return json_error(400, "Bad Request", &err.to_string()),
+        },
+        None if parsed.base_url.is_some() => url_storage.unwrap_or(state.store.storage_kind()),
+        None => return json_error(400, "Bad Request", "provide an API key or Base URL to save"),
+    };
+    // A URL-only edit never authorizes sending a retained Hub token.
+    let stored =
+        if parsed.verify && trimmed_val.is_none() && entry.kind != runvil_keys::ProviderKind::Asset
+        {
+            match provider.resolve() {
+                Ok(resolved) => resolved.key.map(|secret| secret.expose_secret().to_owned()),
+                Err(err) => return json_error(500, "Internal Server Error", &err.to_string()),
+            }
+        } else {
+            None
+        };
     let key = trimmed_val.or(stored.as_deref()).filter(|_| parsed.verify);
-    saved_response(
-        &state.store,
-        &entry,
-        is_custom,
-        stored_kind,
-        key,
-        parsed.base_url.as_deref(),
-    )
-    .await
+    saved_response(&provider, stored_kind, key, parsed.base_url.as_deref()).await
 }
 
 async fn saved_response(
-    store: &CredentialStore,
-    entry: &ProviderEntry,
-    is_custom: bool,
+    provider: &Provider,
     stored_kind: StorageKind,
     key_for_probe: Option<&str>,
     submitted_url: Option<&str>,
 ) -> HttpResponse {
-    let status = match store.status_for(entry, is_custom) {
+    let entry = provider.entry();
+    let status = match provider.status() {
         Ok(status) => status,
         Err(err) => return json_error(500, "Internal Server Error", &err.to_string()),
     };
@@ -639,7 +667,7 @@ async fn saved_response(
     // shown in status. A test of the submitted key belongs to that destination.
     let probe_url = match submitted_url {
         Some(url) if !url.trim().is_empty() => url,
-        Some(_) if entry.key_env == "HF_TOKEN" => &entry.base_url,
+        Some(_) if entry.kind == runvil_keys::ProviderKind::Asset => &entry.base_url,
         _ => &status.effective_base_url,
     };
     let verify = match key_for_probe {
@@ -658,19 +686,45 @@ async fn saved_response(
 }
 
 fn handle_delete_credential(id: &str, state: &ServerState) -> HttpResponse {
-    let Ok((entry, _)) = state.store.lookup_provider(id) else {
-        return json_error(404, "Not Found", "unknown provider");
+    let provider = match state.store.provider(id) {
+        Ok(provider) => provider,
+        Err(err)
+            if err
+                .facts
+                .get(&runvil_types::ErrorFact::Reason)
+                .and_then(serde_json::Value::as_str)
+                == Some("unknown_provider") =>
+        {
+            return json_error(404, "Not Found", "unknown provider");
+        }
+        Err(err) => return json_error(500, "Internal Server Error", &err.to_string()),
     };
-    match state.store.remove(&entry.id) {
+    let result = if provider.is_custom() {
+        provider.remove_custom_endpoint()
+    } else {
+        provider.clear_key()
+    };
+    match result {
         Ok(removed) => json_ok(&DeletePayload { removed }),
         Err(err) => json_error(500, "Internal Server Error", &err.to_string()),
     }
 }
 
 async fn handle_verify_credential(id: &str, body: &[u8], state: &ServerState) -> HttpResponse {
-    let Ok((entry, _)) = state.store.lookup_provider(id) else {
-        return json_error(404, "Not Found", "unknown provider");
+    let provider = match state.store.provider(id) {
+        Ok(provider) => provider,
+        Err(err)
+            if err
+                .facts
+                .get(&runvil_types::ErrorFact::Reason)
+                .and_then(serde_json::Value::as_str)
+                == Some("unknown_provider") =>
+        {
+            return json_error(404, "Not Found", "unknown provider");
+        }
+        Err(err) => return json_error(500, "Internal Server Error", &err.to_string()),
     };
+    let entry = provider.entry();
     let parsed = if body.is_empty() {
         VerifyRequest::default()
     } else {
@@ -679,32 +733,32 @@ async fn handle_verify_credential(id: &str, body: &[u8], state: &ServerState) ->
             Err(_) => return json_error(400, "Bad Request", "malformed JSON body"),
         }
     };
+    let resolved = match provider.resolve() {
+        Ok(resolved) => resolved,
+        Err(err) => return json_error(400, "Bad Request", &err.to_string()),
+    };
     let candidate = match parsed.value.filter(|v| !v.trim().is_empty()) {
         Some(val) => val,
-        None if entry.key_env == "HF_TOKEN" && parsed.base_url.is_some() => {
+        None if entry.kind == runvil_keys::ProviderKind::Asset && parsed.base_url.is_some() => {
             return json_error(
                 400,
                 "Bad Request",
                 "enter a token to test a different Hub URL",
             );
         }
-        None => match state.store.resolve_entry(&entry) {
-            Ok(Some((val, _src))) => val,
-            Ok(None) => {
+        None => match resolved.key {
+            Some(secret) => secret.expose_secret().to_owned(),
+            None => {
                 return json_error(400, "Bad Request", "credential is not configured yet");
             }
-            Err(err) => return json_error(500, "Internal Server Error", &err.to_string()),
         },
     };
     let base_url = match parsed.base_url {
         Some(url) if !url.trim().is_empty() => url,
-        Some(_) if entry.key_env == "HF_TOKEN" => entry.base_url.clone(),
-        _ => match state.store.effective_base_url(&entry) {
-            Ok(url) => url,
-            Err(err) => return json_error(500, "Internal Server Error", &err.to_string()),
-        },
+        Some(_) if entry.kind == runvil_keys::ProviderKind::Asset => entry.base_url.clone(),
+        _ => resolved.base_url.into(),
     };
-    match verify_credential(&entry, &candidate, &base_url).await {
+    match verify_credential(entry, &candidate, &base_url).await {
         Ok(outcome) => json_ok(&outcome),
         Err(err) => json_error(400, "Bad Request", &err.to_string()),
     }
@@ -962,7 +1016,7 @@ mod tests {
     use url::Url;
 
     use super::{ConsoleOptions, saved_response, start_console};
-    use crate::{CredentialStore, CustomDialect, discover_models};
+    use crate::{CredentialStore, Dialect, discover_models};
 
     #[tokio::test]
     async fn discovers_custom_loopback_models_without_authentication() {
@@ -975,7 +1029,7 @@ mod tests {
                 &id,
                 "Local",
                 &format!("http://{addr}/v1/"),
-                CustomDialect::OpenAi,
+                Dialect::OpenAi,
                 None,
             )
             .unwrap();
@@ -1019,20 +1073,19 @@ mod tests {
                 .unwrap();
         });
         let store = CredentialStore::in_memory();
-        let entry = store
+        let saved = store
             .upsert_custom_endpoint(
                 "local-probe",
                 "Local",
                 "http://127.0.0.1:1/unselected",
-                CustomDialect::OpenAi,
+                Dialect::OpenAi,
                 None,
             )
             .unwrap();
+        let provider = store.provider(&saved.entry.key_env).unwrap();
         let response = saved_response(
-            &store,
-            &entry,
-            true,
-            store.storage_kind(),
+            &provider,
+            saved.settings_storage,
             Some("test-only"),
             Some(&base),
         )
@@ -1210,7 +1263,9 @@ mod tests {
 
         mock_task.await.expect("mock task");
         let resolved = store
-            .resolve_for_run_with_env(true, |_| None)
+            .resolver()
+            .with_environment(|_| None)
+            .resolve()
             .expect("resolve");
         assert_eq!(
             resolved

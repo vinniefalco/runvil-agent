@@ -467,12 +467,15 @@ mod tests {
 
     fn defaults(key: Option<&str>) -> ModelOptions {
         let resolved = KeyStore::in_memory()
-            .resolve_for_run_with_env(false, |name| {
+            .resolver()
+            .environment_only()
+            .with_environment(|name| {
                 (name == "GEMINI_API_KEY")
                     .then_some(key)
                     .flatten()
                     .map(str::to_owned)
             })
+            .resolve()
             .unwrap();
         ModelOptions {
             endpoints: resolved.endpoints,
@@ -715,16 +718,21 @@ mod tests {
                     "local-test",
                     "Test",
                     "http://localhost:9988/v1",
-                    runvil_keys::CustomDialect::OpenAi,
+                    runvil_client::Dialect::OpenAi,
                     Some(key),
                 )
                 .unwrap();
         };
         save("first-test-key");
-        let config =
-            runvil_client::BrokerConfig::new(store.endpoints_with_env(true, |_| None).unwrap())
-                .with_model("local-test/one")
-                .with_role(runvil_types::ModelRole::Fast, "local-test/two");
+        let config = runvil_client::BrokerConfig::new(
+            store
+                .resolver()
+                .with_environment(|_| None)
+                .endpoints()
+                .unwrap(),
+        )
+        .with_model("local-test/one")
+        .with_role(runvil_types::ModelRole::Fast, "local-test/two");
         let broker = runvil_client::Broker::new(config).unwrap();
         let targets = broker
             .routes()
@@ -805,7 +813,7 @@ mod tests {
                 "local-test",
                 "Test",
                 "http://localhost:9988/v1",
-                runvil_keys::CustomDialect::OpenAi,
+                runvil_client::Dialect::OpenAi,
                 Some(secret),
             )
             .unwrap();

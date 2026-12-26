@@ -673,16 +673,24 @@ async fn five_concurrent_runs_share_pacer_and_brave_rps_queue_with_fast_control_
                 "mock-ep",
                 "Mock Ep",
                 &format!("{origin}/custom/v1"),
-                agent_auth::CustomDialect::OpenAi,
+                agent_auth::Dialect::OpenAi,
                 Some(key),
             )
             .expect("ep");
     };
     configure(ORIGINAL_KEY);
     store
-        .set_role("default", Some("mock-ep/pro"))
+        .set_role(
+            agent_auth::parse_role("default").expect("default role"),
+            Some("mock-ep/pro"),
+        )
         .expect("default");
-    store.set_role("fast", Some("mock-ep/flash")).expect("fast");
+    store
+        .set_role(
+            agent_auth::parse_role("fast").expect("fast role"),
+            Some("mock-ep/flash"),
+        )
+        .expect("fast");
     store.set("openai", STORED_OPENAI_KEY).expect("stored key");
     store.set("brave", "BSA-shared-brave-key").expect("brave");
     store

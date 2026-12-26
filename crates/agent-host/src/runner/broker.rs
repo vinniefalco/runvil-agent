@@ -555,11 +555,14 @@ mod tests {
     async fn fresh_and_pinned_keep_agent_limits_and_recovery_facts() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let resolved = runvil_keys::KeyStore::in_memory()
-            .resolve_for_run_with_env(false, |key| match key {
+            .resolver()
+            .environment_only()
+            .with_environment(|key| match key {
                 "OPENAI_BASE_URL" => Some(format!("http://{}/v1", listener.local_addr().unwrap())),
                 "OPENAI_API_KEY" => Some("secret-echo".into()),
                 _ => None,
             })
+            .resolve()
             .unwrap();
         let options = ModelOptions {
             endpoints: resolved.endpoints,
@@ -619,7 +622,10 @@ mod tests {
         let runtime = SharedRuntime::new();
         let mut options = ModelOptions {
             endpoints: runvil_keys::KeyStore::in_memory()
-                .resolve_for_run_with_env(false, |_| None)
+                .resolver()
+                .environment_only()
+                .with_environment(|_| None)
+                .resolve()
                 .unwrap()
                 .endpoints,
             invalid_endpoint_urls: vec!["gemini".into()],
@@ -666,9 +672,10 @@ mod tests {
     fn pinned_runpod_rejects_malformed_and_changed_archived_deployments() {
         let options = ModelOptions {
             endpoints: runvil_keys::KeyStore::in_memory()
-                .resolve_for_run_with_env(false, |name| {
-                    (name == "RUNPOD_API_KEY").then(|| "key".to_owned())
-                })
+                .resolver()
+                .environment_only()
+                .with_environment(|name| (name == "RUNPOD_API_KEY").then(|| "key".to_owned()))
+                .resolve()
                 .unwrap()
                 .endpoints,
             ..Default::default()

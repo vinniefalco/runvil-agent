@@ -5,9 +5,9 @@ use std::io::{self, BufRead as _, IsTerminal as _, Write as _};
 use std::process::ExitCode;
 
 use agent_auth::{
-    ConsoleOptions, CredentialSource, CredentialStatus, CredentialStore, CustomDialect,
-    ProviderEntry, VALID_ROLES, VerifyOutcome, catalog, discover_models, find_provider,
-    login_openrouter_pkce, read_secret_line, run_console, verify_credential,
+    ConsoleOptions, CredentialSource, CredentialStatus, CredentialStore, Dialect, Provider,
+    VALID_ROLES, VerifyOutcome, catalog, discover_models, find_provider, login_openrouter_pkce,
+    parse_role, read_secret_line, run_console, verify_credential,
 };
 use agent_host::{HostFailure, Redactor};
 use runvil_types::{Error, ErrorCode, ErrorFact};
@@ -91,7 +91,8 @@ pub(crate) async fn maybe_recover_interactively(
     }
     let key_env = err.facts.get(&ErrorFact::Name).and_then(Value::as_str)?;
     let store = CredentialStore::open_default();
-    let (entry, _) = store.lookup_provider(key_env).ok()?;
+    let provider = store.provider(key_env).ok()?;
+    let entry = provider.entry().clone();
 
     if reason == "provider_rejected_key" {
         eprintln!(
@@ -130,7 +131,7 @@ pub(crate) async fn maybe_recover_interactively(
     if run_console(store.clone(), opts).await.is_err() {
         return None;
     }
-    let has_key = store.resolve_entry(&entry).ok().flatten().is_some();
+    let has_key = provider.resolve().ok().and_then(|r| r.key).is_some();
     has_key.then_some(entry.id)
 }
 
@@ -189,16 +190,19 @@ fn run_status(args: &AuthStatusArgs) -> Result<Option<String>, (Diagnostic, Erro
 
 async fn run_set(mut args: AuthSetArgs) -> Result<(), (Diagnostic, ErrorFormat)> {
     let store = CredentialStore::open_default();
-    let (entry, _) = store
-        .lookup_provider(&args.provider)
+    let provider = store
+        .provider(&args.provider)
         .map_err(|err| (map_auth_error(err), args.error_format))?;
+    let entry = provider.entry().clone();
     // A Hub token is bound to its saved root. If HF_ENDPOINT selects a
     // mirror, save the same root that receives the verification request.
     if entry.key_env == "HF_TOKEN" && args.url.is_none() {
         args.url = Some(
-            store
-                .effective_base_url(&entry)
-                .map_err(|err| (map_auth_error(err), args.error_format))?,
+            provider
+                .resolve()
+                .map_err(|err| (map_auth_error(err), args.error_format))?
+                .base_url
+                .into(),
         );
     }
     let from_stdin = args.stdin || !io::stdin().is_terminal();
@@ -212,9 +216,11 @@ async fn run_set(mut args: AuthSetArgs) -> Result<(), (Diagnostic, ErrorFormat)>
     if args.verify {
         let url = match &args.url {
             Some(url) => url.clone(),
-            None => store
-                .effective_base_url(&entry)
-                .map_err(|err| (map_auth_error(err), args.error_format))?,
+            None => provider
+                .resolve()
+                .map_err(|err| (map_auth_error(err), args.error_format))?
+                .base_url
+                .into(),
         };
         let outcome = verify_credential(&entry, &raw, &url)
             .await
@@ -237,12 +243,12 @@ async fn run_set(mut args: AuthSetArgs) -> Result<(), (Diagnostic, ErrorFormat)>
     }
 
     if let Some(custom_url) = args.url.as_deref() {
-        store
-            .set_base_url(&entry.id, Some(custom_url))
+        provider
+            .set_base_url(Some(custom_url))
             .map_err(|err| (map_auth_error(err), args.error_format))?;
     }
-    let backend = store
-        .set(&entry.id, &raw)
+    let backend = provider
+        .set_key(&raw)
         .map_err(|err| (map_auth_error(err), args.error_format))?;
     eprintln!(
         "saved: {} ({}) stored in {}",
@@ -255,12 +261,17 @@ async fn run_set(mut args: AuthSetArgs) -> Result<(), (Diagnostic, ErrorFormat)>
 
 fn run_remove(args: &AuthRemoveArgs) -> Result<(), (Diagnostic, ErrorFormat)> {
     let store = CredentialStore::open_default();
-    let (entry, is_custom) = store
-        .lookup_provider(&args.provider)
+    let provider = store
+        .provider(&args.provider)
         .map_err(|err| (map_auth_error(err), args.error_format))?;
-    let removed = store
-        .remove(&entry.id)
-        .map_err(|err| (map_auth_error(err), args.error_format))?;
+    let entry = provider.entry();
+    let is_custom = provider.is_custom();
+    let removed = if is_custom {
+        provider.remove_custom_endpoint()
+    } else {
+        provider.clear_key()
+    }
+    .map_err(|err| (map_auth_error(err), args.error_format))?;
     if removed {
         if is_custom {
             eprintln!(
@@ -281,10 +292,10 @@ fn run_remove(args: &AuthRemoveArgs) -> Result<(), (Diagnostic, ErrorFormat)> {
 
 fn run_add_endpoint(args: &AuthAddEndpointArgs) -> Result<(), (Diagnostic, ErrorFormat)> {
     let dialect = match args.dialect.trim().to_ascii_lowercase().as_str() {
-        "openai" => CustomDialect::OpenAi,
-        "openai-responses" => CustomDialect::OpenAiResponses,
-        "anthropic" => CustomDialect::Anthropic,
-        "gemini" => CustomDialect::Gemini,
+        "openai" => Dialect::OpenAi,
+        "openai-responses" => Dialect::OpenAiResponses,
+        "anthropic" => Dialect::Anthropic,
+        "gemini" => Dialect::Gemini,
         other => {
             return Err((
                 Diagnostic::new(
@@ -304,7 +315,7 @@ fn run_add_endpoint(args: &AuthAddEndpointArgs) -> Result<(), (Diagnostic, Error
         None
     };
     let store = CredentialStore::open_default();
-    let entry = store
+    let saved = store
         .upsert_custom_endpoint(
             &args.id,
             args.name.as_deref().unwrap_or(""),
@@ -314,40 +325,36 @@ fn run_add_endpoint(args: &AuthAddEndpointArgs) -> Result<(), (Diagnostic, Error
         )
         .map_err(|err| (map_auth_error(err), args.error_format))?;
     eprintln!(
-        "saved: custom endpoint `{}` -> {} (use `--model {}/<model>`)",
-        entry.id, entry.base_url, entry.id
+        "saved: custom endpoint `{}` -> {} (settings in {}, use `--model {}/<model>`)",
+        saved.entry.id,
+        saved.entry.base_url,
+        saved.settings_storage.label(),
+        saved.entry.id
     );
     Ok(())
 }
 
 async fn run_test(args: AuthTestArgs) -> Result<Option<String>, (Diagnostic, ErrorFormat)> {
     let store = CredentialStore::open_default();
-    let targets: Vec<ProviderEntry> = if let Some(query) = args.provider.as_deref() {
-        let (entry, _) = store
-            .lookup_provider(query)
+    let targets: Vec<Provider> = if let Some(query) = args.provider.as_deref() {
+        let provider = store
+            .provider(query)
             .map_err(|err| (map_auth_error(err), args.error_format))?;
-        vec![entry]
+        vec![provider]
     } else {
-        let statuses = store
-            .list_status()
-            .map_err(|err| (map_auth_error(err), args.error_format))?;
-        let mut all = Vec::with_capacity(statuses.len());
-        for row in statuses {
-            let (entry, _) = store
-                .lookup_provider(&row.id)
-                .map_err(|err| (map_auth_error(err), args.error_format))?;
-            all.push(entry);
-        }
-        all
+        store
+            .providers()
+            .map_err(|err| (map_auth_error(err), args.error_format))?
     };
 
     let mut rows = Vec::new();
     let mut any_invalid = false;
-    for entry in &targets {
-        let resolved = store
-            .resolve_entry(entry)
+    for provider in &targets {
+        let entry = provider.entry();
+        let resolved = provider
+            .resolve()
             .map_err(|err| (map_auth_error(err), args.error_format))?;
-        let Some((secret, source)) = resolved else {
+        let Some(secret) = resolved.key else {
             if args.provider.is_some() {
                 return Err((
                     Diagnostic::new(
@@ -368,10 +375,7 @@ async fn run_test(args: AuthTestArgs) -> Result<Option<String>, (Diagnostic, Err
             }
             continue;
         };
-        let effective_url = store
-            .effective_base_url(entry)
-            .map_err(|err| (map_auth_error(err), args.error_format))?;
-        let outcome = verify_credential(entry, &secret, &effective_url)
+        let outcome = verify_credential(entry, secret.expose_secret(), resolved.base_url.url())
             .await
             .map_err(|err| (map_auth_error(err), args.error_format))?;
         if !outcome.is_valid() {
@@ -381,7 +385,7 @@ async fn run_test(args: AuthTestArgs) -> Result<Option<String>, (Diagnostic, Err
             id: entry.id.clone(),
             display_name: entry.display_name.clone(),
             key_env: entry.key_env.clone(),
-            source,
+            source: resolved.source,
             outcome,
         });
     }
@@ -503,7 +507,8 @@ fn map_auth_error(error: Error) -> Diagnostic {
                 | "invalid_endpoint_id"
                 | "invalid_config"
                 | "empty_secret"
-                | "config_too_large",
+                | "config_too_large"
+                | "edit_too_large",
             ),
         ) => Diagnostic::new(
             ExitKind::UsageOrCheck,
@@ -581,25 +586,27 @@ async fn run_models_list(
 
 fn run_models_role(args: &ModelsRoleArgs) -> Result<Option<String>, (Diagnostic, ErrorFormat)> {
     let store = CredentialStore::open_default();
-    if let Some(ref role) = args.role {
+    if let Some(ref role_raw) = args.role {
+        let parsed_role =
+            parse_role(role_raw).map_err(|err| (map_auth_error(err), args.error_format))?;
+        let role = parsed_role.as_str();
         if args.clear {
             store
-                .set_role(role, None)
+                .set_role(parsed_role, None)
                 .map_err(|err| (map_auth_error(err), args.error_format))?;
             eprintln!("cleared: role `{role}` now inherits `default`");
             return Ok(None);
         }
         if let Some(ref model_slug) = args.model {
             store
-                .set_role(role, Some(model_slug))
+                .set_role(parsed_role, Some(model_slug))
                 .map_err(|err| (map_auth_error(err), args.error_format))?;
             eprintln!("saved: role `{role}` -> `{model_slug}`");
             return Ok(None);
         }
-        let roles = store
-            .roles()
+        let val = store
+            .role(parsed_role)
             .map_err(|err| (map_auth_error(err), args.error_format))?;
-        let val = roles.get(&role.to_ascii_lowercase()).cloned();
         if args.json {
             let payload = serde_json::json!({ "role": role, "model": val });
             return Ok(Some(format!("{payload}\n")));

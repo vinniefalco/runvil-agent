@@ -17,9 +17,10 @@ mod random;
 mod server;
 mod verify;
 
+pub use runvil_client::Dialect;
 pub use runvil_keys::{
-    CredentialSource, CredentialStatus, CustomDialect, KeyStore as CredentialStore, ProviderEntry,
-    StorageKind, VALID_ROLES, catalog, find_provider,
+    CredentialSource, CredentialStatus, KeyStore as CredentialStore, Provider, ProviderEntry,
+    SavedEndpoint, StorageKind, VALID_ROLES, catalog, find_provider, parse_role,
 };
 
 pub use crate::browser::read_secret_line;

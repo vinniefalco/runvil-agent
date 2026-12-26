@@ -117,26 +117,40 @@ impl ModelOptions {
         if self.offline {
             return Ok(());
         }
-        let resolved = store.resolve_for_run(!no_keyring)?;
+        let resolved = if no_keyring {
+            store.resolver().environment_only().resolve()?
+        } else {
+            store.resolve()?
+        };
         self.hub = resolved
             .huggingface
-            .map(|hub| (hub.base_url.into(), hub.token));
-        self.endpoints = resolved.endpoints;
-        self.invalid_endpoint_urls = resolved.invalid_endpoint_urls;
+            .as_ref()
+            .map(|hub| (hub.base_url.url().to_owned(), hub.token.clone()));
+        self.endpoints.clone_from(&resolved.endpoints);
+        self.invalid_endpoint_urls
+            .clone_from(&resolved.invalid_endpoint_urls);
         self.capture_brave_env(broker::non_empty_env);
         if no_keyring {
             return Ok(());
         }
         let explicit = self.model.is_some() || broker::non_empty_env("RUNVIL_MODEL").is_some();
-        for (role, target) in resolved.role_models {
+        for (role, target) in &resolved.role_models {
             if role != "default" || !explicit {
-                self.stored_role_models.entry(role).or_insert(target);
+                self.stored_role_models
+                    .entry(role.clone())
+                    .or_insert_with(|| target.clone());
             }
         }
-        self.brave_key = self.brave_key.take().or(resolved.brave_key);
-        if self.stored_brave_url.is_none() && self.brave_key.is_some() {
-            self.stored_brave_url =
-                Some(store.effective_base_url(runvil_keys::find_provider("brave")?)?);
+        if let Some(brave) = resolved.brave() {
+            if let Some(key) = &brave.key {
+                self.brave_key = self
+                    .brave_key
+                    .take()
+                    .or_else(|| Some(key.expose_secret().to_owned()));
+            }
+            if self.stored_brave_url.is_none() && self.brave_key.is_some() {
+                self.stored_brave_url = Some(brave.base_url.url().to_owned());
+            }
         }
         Ok(())
     }
@@ -1839,7 +1853,10 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut req = test_request(prompt);
         req.model.endpoints = runvil_keys::KeyStore::in_memory()
-            .resolve_for_run_with_env(false, |_| None)
+            .resolver()
+            .environment_only()
+            .with_environment(|_| None)
+            .resolve()
             .unwrap()
             .endpoints;
         req.model.model = Some("unsloth/unused".into());
@@ -2037,7 +2054,10 @@ mod tests {
     fn direct_provider_slug_without_api_key_preserves_prose() {
         let options = ModelOptions {
             endpoints: runvil_keys::KeyStore::in_memory()
-                .resolve_for_run_with_env(false, |_| None)
+                .resolver()
+                .environment_only()
+                .with_environment(|_| None)
+                .resolve()
                 .unwrap()
                 .endpoints,
             ..Default::default()
@@ -2065,13 +2085,16 @@ mod tests {
     fn endpoint_routes_keep_model_paths_and_local_ports() {
         let options = ModelOptions {
             endpoints: runvil_keys::KeyStore::in_memory()
-                .resolve_for_run_with_env(false, |key| match key {
+                .resolver()
+                .environment_only()
+                .with_environment(|key| match key {
                     "UNSLOTH_BASE_URL" => Some("http://localhost:9999/v1".into()),
                     "GEMINI_API_KEY" | "OPENROUTER_API_KEY" | "RUNPOD_API_KEY" => {
                         Some("test-only".into())
                     }
                     _ => None,
                 })
+                .resolve()
                 .unwrap()
                 .endpoints,
             ..Default::default()
@@ -2181,11 +2204,14 @@ mod tests {
         let trace = temp.path().join("live.jsonl");
         req.trace = Some(TraceTarget::File(trace.clone()));
         req.model.endpoints = runvil_keys::KeyStore::in_memory()
-            .resolve_for_run_with_env(false, |k| match k {
+            .resolver()
+            .environment_only()
+            .with_environment(|k| match k {
                 "GEMINI_API_KEY" => Some("private-test-key".into()),
                 "GEMINI_BASE_URL" => Some("https://test.invalid/private-path".into()),
                 _ => None,
             })
+            .resolve()
             .unwrap()
             .endpoints;
         req.model.model = Some("google/selected".into());
@@ -2251,7 +2277,10 @@ mod tests {
     #[test]
     fn rejects_alias_collision_before_attaching_a_provider() {
         let defaults = runvil_keys::KeyStore::in_memory()
-            .resolve_for_run_with_env(false, |_| None)
+            .resolver()
+            .environment_only()
+            .with_environment(|_| None)
+            .resolve()
             .unwrap();
         let gemini = defaults
             .endpoints
@@ -2280,9 +2309,10 @@ mod tests {
     fn refuses_ambiguous_runpod_deployments_even_for_stored_roles() {
         let options = ModelOptions {
             endpoints: runvil_keys::KeyStore::in_memory()
-                .resolve_for_run_with_env(false, |k| {
-                    (k == "RUNPOD_API_KEY").then(|| "private-test-key".into())
-                })
+                .resolver()
+                .environment_only()
+                .with_environment(|k| (k == "RUNPOD_API_KEY").then(|| "private-test-key".into()))
+                .resolve()
                 .unwrap()
                 .endpoints,
             stored_role_models: BTreeMap::from([("fast".into(), "runpod/b/model".into())]),
@@ -2306,11 +2336,14 @@ mod tests {
     fn pinned_direct_requires_the_same_endpoint_and_accepts_rotated_keys() {
         let options = |base: &str, key: &str| ModelOptions {
             endpoints: runvil_keys::KeyStore::in_memory()
-                .resolve_for_run_with_env(false, |name| match name {
+                .resolver()
+                .environment_only()
+                .with_environment(|name| match name {
                     "GEMINI_BASE_URL" => Some(base.to_owned()),
                     "GEMINI_API_KEY" => Some(key.to_owned()),
                     _ => None,
                 })
+                .resolve()
                 .unwrap()
                 .endpoints,
             ..Default::default()
@@ -2525,7 +2558,10 @@ mod tests {
         ).unwrap();
         let mut request = test_request(prompt);
         request.model.endpoints = runvil_keys::KeyStore::in_memory()
-            .resolve_for_run_with_env(false, |_| None)
+            .resolver()
+            .environment_only()
+            .with_environment(|_| None)
+            .resolve()
             .unwrap()
             .endpoints;
         request

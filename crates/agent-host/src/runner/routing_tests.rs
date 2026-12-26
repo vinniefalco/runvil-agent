@@ -102,7 +102,10 @@ fn check_provider_key(expected: &str) {
 fn fresh_runs_require_a_direct_selection_only_when_live() {
     let mut options = ModelOptions {
         endpoints: runvil_keys::KeyStore::in_memory()
-            .resolve_for_run_with_env(false, |_| None)
+            .resolver()
+            .environment_only()
+            .with_environment(|_| None)
+            .resolve()
             .unwrap()
             .endpoints,
         ..Default::default()

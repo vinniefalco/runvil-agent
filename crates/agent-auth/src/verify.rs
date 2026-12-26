@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use reqwest::Client;
 use runvil_client::{BaseUrl, Client as ProviderClient, Endpoint};
-use runvil_keys::{ProbeKind, ProviderEntry, ProviderKind, validate_http_base, validate_secret};
+use runvil_keys::{
+    ModelSourceState, ProbeKind, ProviderEntry, ProviderKind, validate_http_base, validate_secret,
+};
 use runvil_types::{Error, ErrorCode, ModelDescriptor, SecretString};
 use serde::Serialize;
 
@@ -111,23 +113,16 @@ pub async fn verify_credential(
     let base = validate_http_base(base_url)?;
 
     if entry.kind != ProviderKind::Model || entry.probe == ProbeKind::OpenrouterKey {
-        return probe_special_http(entry, &base, secret).await;
+        return probe_special_http(entry, base.url(), secret).await;
     }
     let key = SecretString::new(secret)?;
-    let client = direct_probe(entry, BaseUrl::new(&base)?, Some(key))?;
+    let endpoint = Endpoint::new(&entry.id, entry.model_provider()?, base, Some(key))?;
+    let client =
+        ProviderClient::new(endpoint)?.with_request_limits(VERIFY_TIMEOUT, MAX_MODELS_BYTES);
     Ok(outcome_from_models_result(
         &entry.display_name,
         client.fetch_models().await,
     ))
-}
-
-fn direct_probe(
-    entry: &ProviderEntry,
-    base: BaseUrl,
-    key: Option<SecretString>,
-) -> Result<ProviderClient, Error> {
-    let endpoint = Endpoint::new(&entry.id, entry.model_provider()?, base, key)?;
-    Ok(ProviderClient::new(endpoint)?.with_request_limits(VERIFY_TIMEOUT, MAX_MODELS_BYTES))
 }
 
 /// Queries `/models` in parallel across configured model providers, optionally
@@ -141,42 +136,36 @@ pub async fn discover_models(
     store: &CredentialStore,
     provider_filter: Option<&str>,
 ) -> Result<Vec<ProviderModels>, Error> {
-    let targets = if let Some(filter) = provider_filter {
-        let target = store.lookup_provider(filter)?;
-        if target.0.kind != ProviderKind::Model {
-            return Ok(Vec::new());
-        }
-        vec![target]
-    } else {
-        let statuses = store.list_status()?;
-        let mut list = Vec::new();
-        for status in statuses {
-            // A saved custom ID can now be a built-in alias. Its credential
-            // name still identifies the exact entry that produced this row.
-            let Ok((entry, is_custom)) = store.lookup_provider(&status.key_env) else {
-                continue;
-            };
-            if entry.kind == ProviderKind::Model {
-                list.push((entry, is_custom));
-            }
-        }
-        list
-    };
-
     let mut out = Vec::new();
     let mut tasks = tokio::task::JoinSet::new();
-    for (entry, is_custom) in targets {
-        match discovery_inputs(store, &entry, is_custom) {
-            Ok(Some((base_url, key))) => {
-                tasks.spawn(fetch_provider_models(entry, base_url, key));
+    if let Some(filter) = provider_filter {
+        let provider = store.provider(filter)?;
+        if provider.entry().kind != ProviderKind::Model {
+            return Ok(Vec::new());
+        }
+        let entry = provider.entry().clone();
+        match provider.model_endpoint() {
+            Ok(Some(endpoint)) => {
+                tasks.spawn(fetch_provider_models(entry, endpoint));
             }
-            Ok(None) if provider_filter.is_some() => {
+            Ok(None) => {
                 let message = format!("`{}` is not configured yet", entry.key_env);
                 out.push(ProviderModels::failed(entry, message));
             }
-            Ok(None) => {}
             Err(err) => {
                 out.push(ProviderModels::failed(entry, err.prose));
+            }
+        }
+    } else {
+        for source in store.model_sources()? {
+            match source.state {
+                ModelSourceState::Ready(endpoint) => {
+                    tasks.spawn(fetch_provider_models(source.entry, endpoint));
+                }
+                ModelSourceState::Unconfigured => {}
+                ModelSourceState::Invalid(err) => {
+                    out.push(ProviderModels::failed(source.entry, err.prose));
+                }
             }
         }
     }
@@ -192,35 +181,10 @@ pub async fn discover_models(
     Ok(out)
 }
 
-fn discovery_inputs(
-    store: &CredentialStore,
-    entry: &ProviderEntry,
-    is_custom: bool,
-) -> Result<Option<(BaseUrl, Option<SecretString>)>, Error> {
-    // Resolve one provider at a time so a bad route cannot block other probes.
-    let url = store.effective_base_url(entry)?;
-    let base = BaseUrl::new(&url)?;
-    if let Some((value, _)) = store.resolve_entry(entry)? {
-        let key = SecretString::new(validate_secret(&value)?)?;
-        return Ok(Some((base, Some(key))));
-    }
-    if !base.is_loopback() {
-        return Ok(None);
-    }
-    // Saved overrides differ from the catalog default. An explicit environment
-    // override can also select the exact same URL as the default.
-    let explicit = is_custom
-        || url != entry.base_url
-        || std::env::var(&entry.url_env).is_ok_and(|value| value == url);
-    Ok(explicit.then_some((base, None)))
-}
-
-async fn fetch_provider_models(
-    entry: ProviderEntry,
-    base_url: BaseUrl,
-    secret_opt: Option<SecretString>,
-) -> ProviderModels {
-    let client = match direct_probe(&entry, base_url, secret_opt) {
+async fn fetch_provider_models(entry: ProviderEntry, endpoint: Endpoint) -> ProviderModels {
+    let client = match ProviderClient::new(endpoint)
+        .map(|client| client.with_request_limits(VERIFY_TIMEOUT, MAX_MODELS_BYTES))
+    {
         Ok(client) => client,
         Err(err) => return ProviderModels::failed(entry, err.message),
     };
@@ -371,46 +335,56 @@ async fn probe_special_http(
 
 #[cfg(test)]
 mod tests {
-    use super::discovery_inputs;
     use crate::{CredentialStore, find_provider};
 
     #[test]
     fn keyless_discovery_requires_an_explicit_loopback_url() {
         let store = CredentialStore::in_memory();
         let entry = find_provider("unsloth").unwrap();
-        // Keep the catalog identity intact. Isolate any real overrides in a
-        // child process instead of changing the shared process environment.
-        if std::env::var_os(&entry.key_env).is_some() || std::env::var_os(&entry.url_env).is_some()
-        {
-            let child = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "verify::tests::keyless_discovery_requires_an_explicit_loopback_url",
-                ])
-                .env_remove(&entry.key_env)
-                .env_remove(&entry.url_env)
-                .output()
-                .unwrap();
-            assert!(
-                child.status.success()
-                    && String::from_utf8_lossy(&child.stdout).contains("1 passed"),
-                "{child:?}"
-            );
-            return;
-        }
-        assert!(discovery_inputs(&store, entry, false).unwrap().is_none());
+        let provider = store.provider(&entry.id).unwrap();
 
-        store
-            .set_base_url(&entry.id, Some("http://[::1]:12345/v1"))
-            .unwrap();
-        let (base, key) = discovery_inputs(&store, entry, false).unwrap().unwrap();
-        assert!(base.is_loopback());
-        assert!(key.is_none());
+        assert!(
+            store
+                .resolver()
+                .with_environment(|_| None)
+                .model_endpoint(&provider)
+                .unwrap()
+                .is_none()
+        );
 
-        store
-            .set_base_url(&entry.id, Some("https://localhost.example.test/v1"))
+        // Saving the exact catalog default loopback URL enables keyless discovery.
+        provider.set_base_url(Some(&entry.base_url)).unwrap();
+        let ep = store
+            .resolver()
+            .with_environment(|_| None)
+            .model_endpoint(&provider)
+            .unwrap()
             .unwrap();
-        assert!(discovery_inputs(&store, entry, false).unwrap().is_none());
-        assert!(discovery_inputs(&store, entry, true).unwrap().is_none());
+        assert!(ep.base_url().is_loopback());
+        assert!(ep.key().is_none());
+
+        provider
+            .set_base_url(Some("http://[::1]:12345/v1"))
+            .unwrap();
+        let ep = store
+            .resolver()
+            .with_environment(|_| None)
+            .model_endpoint(&provider)
+            .unwrap()
+            .unwrap();
+        assert!(ep.base_url().is_loopback());
+        assert!(ep.key().is_none());
+
+        provider
+            .set_base_url(Some("https://localhost.example.test/v1"))
+            .unwrap();
+        assert!(
+            store
+                .resolver()
+                .with_environment(|_| None)
+                .model_endpoint(&provider)
+                .unwrap()
+                .is_none()
+        );
     }
 }
