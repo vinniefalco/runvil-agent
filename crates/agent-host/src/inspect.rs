@@ -54,7 +54,7 @@ pub enum InspectKind {
     Events,
     /// Windowed effect and answer records (`from_seq`, `limit`, or `tail`).
     Effects,
-    /// Recorded configuration, catalogs, startup state, and source sizes.
+    /// Recorded setup, Plugin permissions, startup state and source sizes.
     Manifest,
     /// Archived prompt text keyed by exact finder name.
     Sources,
@@ -246,11 +246,27 @@ impl InspectQuery {
         let cutoff = self.at.unwrap_or(stored.len()).min(stored.len());
         let records = &stored[..cutoff];
         if views.contains(&InspectKind::Rounds) {
+            // A request can be on another page, or copied from a parent
+            // before this run dispatches it to a different provider.
+            let answers: BTreeMap<_, _> = records
+                .iter()
+                .filter(|row| row.record.kind == RecordKind::Answer)
+                .filter_map(|row| {
+                    let target = row.answer.as_ref()?.get("attribution")?;
+                    Some(((row.record.task_id.as_str(), row.record.effect_id?), target))
+                })
+                .collect();
             let rounds = windowed_records(
                 records,
                 self,
                 |rec| rec.kind == RecordKind::Effect && rec.payload.get("Chat").is_some(),
-                |seq, sr| round_json(seq, sr, redactor, max_bytes),
+                |seq, sr| {
+                    let target = sr
+                        .record
+                        .effect_id
+                        .and_then(|id| answers.get(&(sr.record.task_id.as_str(), id)).copied());
+                    round_json(seq, sr, target, redactor, max_bytes)
+                },
             );
             fields.insert("rounds".into(), rounds);
         }
@@ -314,13 +330,25 @@ fn bounded(value: Value, max_bytes: usize) -> Value {
     json!({"truncated": true, "total_bytes": total_bytes, "preview": preview})
 }
 
-fn round_json(seq: usize, sr: &StoredRecord, redactor: &Redactor, max_bytes: usize) -> Value {
+fn round_json(
+    seq: usize,
+    sr: &StoredRecord,
+    attribution: Option<&Value>,
+    redactor: &Redactor,
+    max_bytes: usize,
+) -> Value {
     let compact = &sr.record.payload["Chat"];
     let mut row = record_header(
         seq,
         &sr.record,
         redactor.redact_str(&sr.record.task_id).into_owned(),
     );
+    if let Some(target) = attribution {
+        row.insert(
+            "attribution".into(),
+            bounded(redactor.redact_json(target), max_bytes),
+        );
+    }
     // Old journals contain only the compact offer. Never resolve a missing
     // binding against a current model catalog or reconstruct tool definitions.
     let chat = sr.answer.as_ref().and_then(|request| request.get("Chat"));

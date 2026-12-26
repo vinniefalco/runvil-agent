@@ -19,7 +19,7 @@ The repository is a Cargo workspace (`members = ["crates/*"]`, `resolver = "3"`)
 
 ## Model selection and replay
 
-Supply a direct `endpoint/model` or a role binding for live execution. Missing selections return `provider.config` (exit 3). Use `--offline` for model-free runs. Let Core initialize `RunSetup` from the broker. `Launch.model` is display metadata. A nonempty prefix pins the archived endpoint, model and roles. Reject incompatible routes and allow reselection at record zero. Trace only `model_origin`, never API paths.
+Supply a direct `endpoint/model` or a role binding for live execution. Missing selections return `provider.config` (exit 3). Use `--offline` for model-free runs. Let Core initialize `RunSetup` from the broker. Replay uses recorded decisions and answers. Resolve new calls from current settings, including unanswered requests at a cutoff. Keep `Launch.model` and each answer’s provider and model labels for inspection only. Trace only `model_origin`, never API paths.
 
 ## Direct Brave Search
 

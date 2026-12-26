@@ -39,11 +39,12 @@ runvil inspect 1 --journal runs.db --details --from-seq 10 --limit 5
 
 - Omit the prompt to reuse archived sources and input. Replay requires a complete setup and prefix, even for inspectable older journals.
 - Pass `--prompt report.md` or a positional file to replace the entire graph, including in-place edits.
-- A nonempty prefix pins the catalog, roles and route. The same model name on another endpoint counts as a different model. If the recorded route is incompatible, or to switch models, pass `--until-record 0` with a fresh selection. This preserves seed, logical start and parent but repeats **all** work, including writes.
+- If `fast` used A yesterday and uses B today, replay returns A’s saved replies. The first new `fast` request goes to B. New requests can send earlier messages and tool results to the current provider. To repeat **all** work, including writes, use `--until-record 0`.
+- Replay checks the requested role, settings, messages and tools. It reproduces earlier selection failures and compaction decisions. A prompt that explicitly reads `models.available()` sees the current local catalog, empty when unavailable. A prompt that branches on model details can therefore diverge.
 
 Resupply trusted Plugins for setup and preludes. Replay skips discovery, inference, renders and tool calls, restoring successful memory filesystem writes. After skipping an external Plugin call or render, Agent blocks live calls and renders across that Plugin's Packs because private state may differ. Bundled Plugins support continuation.
 
-Live work checks endpoint identity and uses current credentials. An unanswered request at the cutoff can run live. `--offline` permits recorded answers, tools and writes. Repeat `--workdir` for live access to disk as it is now.
+An unanswered request at the cutoff can run live. New calls use current model and role settings, credentials and search service. A provider can reject incompatible conversation data, such as a signed turn from another service. `--offline` permits recorded answers, tools and writes. Repeat `--workdir` for live access to disk as it is now.
 
 ## Debug a prompt in stages
 
@@ -196,7 +197,8 @@ Use a direct executable, optional literal arguments, an optional fixed `cwd` and
 
 ### Inspection options
 
-- `--manifest` shows saved setup, catalog, roles and Plugins. Replay uses recorded profiles and choices. `--sources` previews prompts; `--source NAME` selects from `source_index`.
+- `--manifest` shows saved setup, workspace permissions and prepared Plugins. `--sources` previews prompts; `--source NAME` selects from `source_index`.
+- `--rounds --json` pairs each request with `attribution` when an answer is in view. It shows the configured provider, requested model, status and the model name reported by the service when available. These labels help explain a result. The provider may change the implementation behind a name. A copied request can have a different provider on its answer if the cutoff came between them.
 - `--rounds --json` shows tools and `request.binding`. `--details --json` pairs payloads with typed details and any raw exchanges. In recordings with reasoning controls, `payload.Chat` stores requested `effort` and `thinking_budget` alongside resolved `effective` settings. Compare `detail.Chat.binding.requested_options` with resolved `options` and the role constraint `required_thinking`. Older journals may omit these fields.
 - For either view use `--from-seq N` (inclusive) and `--limit N` or `--tail N` (default 50, maximum 200). `--max-bytes N` bounds previews per field or payload (default 32768).
 - `--usage`, `--top N`, `--diff RUN_ID`: section totals, costly calls and same-journal comparisons. `--events`, `--effects`: events and compact requests/answers. Filter with `--task ID` or `--at N` (exclusive).

@@ -2,7 +2,7 @@
 //! breakpoints, divergence handling, lock contention, and token usage inspection.
 
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
@@ -111,9 +111,9 @@ fn end_to_end_pipeline_stop_inspect_edit_and_prefix_replay_with_zero_llm_reexecu
 }
 
 #[test]
-fn recorded_provider_roles_survive_offline_replay_and_reject_live_rerouting() {
+fn only_new_inference_needs_a_current_model_and_uses_the_current_endpoint() {
     let temp = TempDir::new().unwrap();
-    let journal = temp.path().join("provider.db");
+    let journal = temp.path().join("roles.db");
     let prompt = temp.path().join("pipeline.md");
     fs::write(&prompt, PIPELINE_PROMPT).unwrap();
     let server = MockOpenAi::start();
@@ -130,39 +130,321 @@ fn recorded_provider_roles_survive_offline_replay_and_reject_live_rerouting() {
         .unwrap();
     assert!(parent.status.success(), "{parent:?}");
     assert_eq!(server.chat_count(), 4);
-    server.stop();
     fs::rename(&prompt, temp.path().join("removed.md")).unwrap();
     let replay = || {
         let mut cmd = other.command(temp.path());
         cmd.current_dir(temp.path())
             .args(["replay", "1", "--journal"])
             .arg(&journal)
-            .env("RUNVIL_MODEL", "openai/different-model")
             .env("RUNVIL_INCLUDE_DIRS", temp.path().join("missing"));
         cmd
     };
-    let wrong = replay().args(["--until-before", "Step4"]).output().unwrap();
-    assert!(!wrong.status.success());
-    assert!(
-        String::from_utf8_lossy(&wrong.stderr).contains("deployment changed"),
-        "{wrong:?}"
+    let suffix = ["--until-before", "Step4"];
+    let missing = replay()
+        .args(suffix)
+        .args(["--error-format", "json"])
+        .output()
+        .unwrap();
+    assert_eq!(missing.status.code(), Some(3), "{missing:?}");
+    let error: Value = serde_json::from_slice(&missing.stderr).unwrap();
+    assert_eq!(error["code"], "provider.config", "{error}");
+    let failed = inspect_rounds(temp.path(), "2", &["--usage"]);
+    assert_eq!(failed["run"]["status"], "failed");
+    assert_eq!(failed["usage"]["replayed_calls"], 3);
+    let rounds = failed["rounds"]["records"].as_array().unwrap();
+    assert_eq!(rounds.len(), 4);
+    assert!(rounds[3].get("attribution").is_none());
+    assert_eq!((server.chat_count(), other.chat_count()), (4, 0));
+
+    let child = replay()
+        .args(suffix)
+        .env("RUNVIL_MODEL", "openai/mock-model")
+        .output()
+        .unwrap();
+    assert!(child.status.success(), "{child:?}");
+    assert_eq!(
+        child.stdout,
+        b"llm-1:p1|llm-2:p2:llm-1:p1|llm-3:p3-old:llm-2:p2:llm-1:p1|llm-1:p4:llm-3:p3-old:llm-2:p2:llm-1:p1\n"
     );
-    assert_eq!(other.chat_count(), 0);
+    let current = inspect_rounds(temp.path(), "3", &[]);
+    assert_eq!(current["run"]["model"], "openai/mock-model");
+    assert_eq!((server.chat_count(), other.chat_count()), (4, 1));
+
     fs::write(temp.path().join("credentials.vault.toml"), "[").unwrap();
-    let copied = replay()
-        .args(["--offline", "--model", "openai/mock-model"])
-        .output()
-        .unwrap();
-    assert!(copied.status.success(), "{copied:?}");
-    assert_eq!(copied.stdout, parent.stdout);
-    let conflict = replay()
-        .args(["--role", "default=openai/different-model"])
-        .output()
-        .unwrap();
-    assert!(!conflict.status.success());
-    assert!(String::from_utf8_lossy(&conflict.stderr).contains("role changed"));
-    assert_eq!(other.chat_count(), 0);
+    for selection in [
+        &[][..],
+        &["--offline", "--model", "openai/mock-model"],
+        &["--role", "default=openai/different-model"],
+    ] {
+        let copied = replay().args(selection).output().unwrap();
+        assert!(copied.status.success(), "{copied:?}");
+        assert_eq!(copied.stdout, parent.stdout);
+        assert_eq!((server.chat_count(), other.chat_count()), (4, 1));
+    }
+    server.stop();
     other.stop();
+}
+
+fn inspect_rounds(dir: &Path, run: &str, args: &[&str]) -> Value {
+    let output = isolated_bin(dir)
+        .current_dir(dir)
+        .args([
+            "inspect",
+            run,
+            "--journal",
+            "roles.db",
+            "--json",
+            "--rounds",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+// Both arms have asked. Keep whichever answer arrived first, regardless of task order.
+fn parallel_cut(parent: &Value) -> (u64, usize) {
+    let rounds = parent["rounds"]["records"].as_array().unwrap();
+    assert_eq!(rounds.len(), 2);
+    let answers: Vec<_> = parent["effects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["kind"] == "answer" && row["payload"].get("Chat").is_some())
+        .collect();
+    assert_eq!(answers.len(), 2);
+    for row in rounds {
+        assert!(row["seq"].as_u64().unwrap() < answers[0]["seq"].as_u64().unwrap());
+        assert_eq!(
+            row["attribution"],
+            json!({
+                "provider": "openai", "requested_model": "mock-model",
+                "reported_model": "mock-model", "status": "answered"
+            })
+        );
+    }
+    let pending = answers[1];
+    let index = rounds
+        .iter()
+        .position(|row| {
+            row["task_id"] == pending["task_id"] && row["effect_id"] == pending["effect_id"]
+        })
+        .unwrap();
+    (pending["seq"].as_u64().unwrap(), index)
+}
+
+fn assert_mixed_rounds(dir: &Path, parent: &Value, cut: u64, pending: usize) {
+    let original = &parent["rounds"]["records"];
+    let early = inspect_rounds(dir, "2", &["--at", &cut.to_string()]);
+    let visible = &early["rounds"]["records"];
+    assert_eq!(visible.as_array().unwrap().len(), 2);
+    assert_eq!(visible[1 - pending], original[1 - pending]);
+    assert!(visible[pending].get("attribution").is_none());
+
+    let child = inspect_rounds(dir, "2", &["--usage"]);
+    assert_eq!(child["run"]["replayed_records"], cut);
+    assert_eq!(child["usage"]["replayed_calls"], 1);
+    assert_eq!(child["usage"]["live_calls"], 1);
+    let rows = &child["rounds"]["records"];
+    assert_eq!(rows.as_array().unwrap().len(), 2);
+    assert_eq!(rows[1 - pending], original[1 - pending]);
+    let resumed = &rows[pending];
+    assert_eq!(resumed["request"], original[pending]["request"]);
+    assert_eq!(resumed["request"]["binding"]["id"]["name"], "mock-model");
+    assert_eq!(
+        resumed["attribution"],
+        json!({
+            "provider": "runpod", "requested_model": "current-fast",
+            "reported_model": "served-revision", "status": "answered"
+        })
+    );
+    let seq = resumed["seq"].to_string();
+    let page = inspect_rounds(dir, "2", &["--from-seq", &seq, "--limit", "1"]);
+    assert_eq!(page["rounds"]["records"], json!([resumed]));
+    let copy = inspect_rounds(dir, "3", &[]);
+    assert_eq!(copy["run"]["parent_run_id"], 2);
+    assert_eq!(copy["rounds"]["records"], *rows);
+    assert_eq!(
+        inspect_rounds(dir, "1", &[])["rounds"]["records"],
+        *original
+    );
+}
+
+#[test]
+fn only_the_unanswered_parallel_arm_uses_the_current_workspace_role() {
+    let temp = TempDir::new().unwrap();
+    let dir = temp.path();
+    fs::write(
+        dir.join("roles.md"),
+        "---\nname: roles\ndescription: Parallel replies\nrunvil: 0\n---\n\n\
+         ## Draft\n\n```lua\nlocal r = tasks.fanout('../Worker', {'left', 'right'})\n\
+         return r[1].text .. '|' .. r[2].text\n```\n\n\
+         ## Worker\n\n```lua\nreturn models.infer(models.get('fast'), item)\n```\n",
+    )
+    .unwrap();
+    let config = dir.join("runvil.toml");
+    let roles = "[models]\ndefault = 'openai/mock-model'\nfast = 'openai/mock-model'\n";
+    fs::write(&config, roles).unwrap();
+    let original = MockOpenAi::start();
+    let (tx, requests) = mpsc::channel();
+    let current = MockHttpServer::start(move |mut stream| {
+        let (headers, body) = read_http_request(&mut stream).unwrap_or_default();
+        tx.send((headers, body)).unwrap();
+        let reply = json!({"model":"served-revision","choices":[{
+            "index":0,"delta":{"content":"new-answer"},"finish_reason":"stop"
+        }], "usage":crate::common::usage(10, 3)});
+        let sse = format!("data: {reply}\n\ndata: [DONE]\n\n");
+        let _ = stream.write_all(&http_ok_response("text/event-stream", &sse));
+    });
+    let run = |args: &[&str]| {
+        original
+            .command(dir)
+            .current_dir(dir)
+            .env("RUNPOD_BASE_URL", format!("http://{}/v1", current.addr()))
+            .env("RUNPOD_API_KEY", "current-role-key")
+            .args(args)
+            .args([
+                "--workspace",
+                ".",
+                "--no-default-plugins",
+                "--journal",
+                "roles.db",
+            ])
+            .output()
+            .unwrap()
+    };
+    let first = run(&["run", "roles.md"]);
+    assert!(first.status.success(), "{first:?}");
+    assert_eq!(original.chat_count(), 2);
+    assert_eq!(requests.try_iter().count(), 0);
+    let parent = inspect_rounds(dir, "1", &["--effects"]);
+    let (cut, pending) = parallel_cut(&parent);
+    let changed = roles.replace("fast = 'openai/mock-model'", "fast = 'runpod/current-fast'");
+    fs::write(&config, &changed).unwrap();
+    let fork = ["replay", "1", "--until-record", &cut.to_string()];
+    let child = run(&fork);
+    assert!(child.status.success(), "{child:?}");
+    let sent: Vec<_> = requests.try_iter().collect();
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].0.starts_with("POST /v1/chat/completions "));
+    let body: Value = serde_json::from_slice(&sent[0].1).unwrap();
+    assert_eq!(body["model"], "current-fast");
+    let item = body["messages"][0]["content"].as_str().unwrap();
+    assert!(matches!(item, "left" | "right"));
+    let pending_seq = &parent["rounds"]["records"][pending]["seq"];
+    let request = parent["effects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| &row["seq"] == pending_seq)
+        .unwrap();
+    assert!(
+        request["payload"]["Chat"]["messages"]
+            .to_string()
+            .contains(item)
+    );
+    let before = String::from_utf8(first.stdout).unwrap();
+    let replaced = before
+        .trim()
+        .split('|')
+        .find(|text| text.ends_with(item))
+        .unwrap();
+    assert_eq!(
+        child.stdout,
+        before.replace(replaced, "new-answer").as_bytes()
+    );
+
+    fs::write(dir.join("credentials.vault.toml"), "[").unwrap();
+    let copy = run(&["replay", "2"]);
+    assert!(copy.status.success(), "{copy:?}");
+    assert_eq!(copy.stdout, child.stdout);
+    assert_mixed_rounds(dir, &parent, cut, pending);
+
+    fs::write(&config, format!("{changed}[files]\nread = ['docs']\n")).unwrap();
+    let denied = run(&["replay", "1", "--offline"]);
+    assert!(!denied.status.success());
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("workspace permissions changed"));
+    assert_eq!(original.chat_count(), 2);
+    assert_eq!(requests.try_iter().count(), 0);
+}
+
+#[test]
+fn failed_and_dropped_live_attempts_name_the_current_model_without_a_reported_name() {
+    let temp = TempDir::new().unwrap();
+    let dir = temp.path();
+    fs::write(dir.join("pipeline.md"), PIPELINE_PROMPT).unwrap();
+    let original = MockOpenAi::start();
+    let first = original
+        .command(dir)
+        .current_dir(dir)
+        .args(["run", "pipeline.md", "--model", "openai/mock-model"])
+        .args(["--no-default-plugins", "--journal", "roles.db"])
+        .output()
+        .unwrap();
+    assert!(first.status.success(), "{first:?}");
+    assert_eq!(original.chat_count(), 4);
+
+    for (run, status, exit) in [("2", "failed", 3), ("3", "dropped", 4)] {
+        let (tx, requests) = mpsc::channel();
+        let current = MockHttpServer::start(move |mut stream| {
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let (headers, body) = read_http_request(&mut stream).unwrap_or_default();
+            tx.send((headers, body)).unwrap();
+            if status == "failed" {
+                let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 11\r\nConnection: close\r\n\r\nsecret-echo");
+            } else {
+                // Hold this request until the CLI cancels it and closes the connection.
+                let _ = stream.read_exact(&mut [0]);
+            }
+        });
+        let mut cmd = isolated_bin(dir);
+        cmd.current_dir(dir)
+            .env("OPENAI_BASE_URL", format!("http://{}/v1", current.addr()))
+            .env("OPENAI_API_KEY", "secret-echo")
+            .args([
+                "replay",
+                "1",
+                "--until-before",
+                "Step4",
+                "--model",
+                "openai/replacement",
+            ])
+            .args(["--journal", "roles.db", "--error-format", "json"]);
+        if status == "dropped" {
+            cmd.args(["--timeout", "2"]);
+        }
+        let result = cmd.output().unwrap();
+        assert_eq!(result.status.code(), Some(exit), "{result:?}");
+        assert!(!String::from_utf8_lossy(&result.stderr).contains("secret-echo"));
+        let diagnostic: Value = serde_json::from_slice(&result.stderr).unwrap();
+        let code = if status == "failed" {
+            "provider.auth_failed"
+        } else {
+            "run.timeout"
+        };
+        assert_eq!(diagnostic["code"], code, "{diagnostic}");
+        let sent: Vec<_> = requests.try_iter().collect();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].0.starts_with("POST /v1/chat/completions "));
+        let body: Value = serde_json::from_slice(&sent[0].1).unwrap();
+        assert_eq!(body["model"], "replacement");
+        assert_eq!(
+            body["messages"][0]["content"],
+            "p4:llm-3:p3-old:llm-2:p2:llm-1:p1"
+        );
+        let view = inspect_rounds(dir, run, &["--tail", "1"]);
+        assert!(!view.to_string().contains("secret-echo"));
+        assert_eq!(
+            view["rounds"]["records"][0]["attribution"],
+            json!({
+                "provider": "openai", "requested_model": "replacement", "status": status
+            })
+        );
+        assert_eq!(original.chat_count(), 4);
+    }
 }
 
 const BRAVE_PATH: &str = "private-brave-deployment-canary";
@@ -204,7 +486,7 @@ fn assert_brave_requests(requests: &mpsc::Receiver<String>, expected: &[(&str, &
 }
 
 #[tokio::test]
-async fn direct_brave_replay_defers_credentials_and_pins_only_the_deployment() {
+async fn direct_brave_replay_defers_credentials_and_uses_runtime_rate() {
     let temp = TempDir::new().unwrap();
     let dir = temp.path();
     fs::write(
@@ -259,34 +541,31 @@ async fn direct_brave_replay_defers_credentials_and_pins_only_the_deployment() {
 
     let suffix = ["replay", "1", "--until-before", "Suffix"];
     store.set("brave", ROTATED_KEY).unwrap();
+    let (tx, current_requests) = mpsc::channel();
+    let current = brave_recorder(tx);
+    let changed = format!("http://{}/{BRAVE_PATH}", current.addr());
     let overridden = [&suffix[..], &["--search-rps=8"]].concat();
     for args in [&suffix[..], &overridden] {
-        run(args, dir, &endpoint, None);
-        assert_brave_requests(&requests, &[("second", ROTATED_KEY)]);
+        run(args, dir, &changed, None);
+        assert_brave_requests(&current_requests, &[("second", ROTATED_KEY)]);
+        assert_brave_requests(&requests, &[]);
     }
-    run(&suffix, broken.path(), &endpoint, Some("auth.store_error"));
-    run(
-        &suffix,
-        dir,
-        &format!("{endpoint}/changed"),
-        Some("journal.route_conflict"),
-    );
+    run(&suffix, broken.path(), &changed, Some("auth.store_error"));
+    assert_brave_requests(&current_requests, &[]);
     assert_brave_requests(&requests, &[]);
 
     let journal = Journal::open_existing(&dir.join("brave.db"))
         .await
         .unwrap()
         .unwrap();
-    let runs = journal.runs().await.unwrap();
-    // A rejected live credential snapshot fails before publishing a child run.
-    assert_eq!(runs.len(), 5);
-    for run in runs {
+    for run in journal.runs().await.unwrap() {
         let manifest = journal.manifest(run.id).await.unwrap().unwrap();
         assert_brave_redacted(&manifest.to_string());
         assert_brave_redacted(run.result.as_deref().unwrap_or_default());
-        let agent = &manifest["agent"];
-        assert_eq!(agent["routes"]["brave"]["origin"], origin);
-        assert!(agent.get("activation").is_none());
+        let agent = manifest["agent"].as_object().unwrap();
+        for field in ["provenance", "routes", "activation"] {
+            assert!(!agent.contains_key(field), "{field}");
+        }
         assert!(!manifest.to_string().contains("search_rps"));
     }
 }
@@ -344,10 +623,26 @@ return var.first .. ':' .. var.answer .. ':' .. second .. ':' .. next\n\
     fs::write(&marker, "outside").unwrap();
     fs::rename(prompt, temp.path().join("moved.md")).unwrap();
     let suffix = command(&["replay", "1", "--until-before", "Suffix"])
+        .args(["--model", "openai/mock-model"])
         .output()
         .unwrap();
     assert!(suffix.status.success(), "{suffix:?}");
     assert_eq!(suffix.stdout, b"first:llm-1:one:second:llm-3:two\n");
+    assert_eq!((brave.search_count(), provider.chat_count()), (3, 3));
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "outside");
+
+    let source = fs::read_to_string(temp.path().join("moved.md")).unwrap();
+    fs::write(
+        temp.path().join("guard.md"),
+        source.replace("'first'", "'changed'"),
+    )
+    .unwrap();
+    let diverged = command(&["replay", "1", "--until-before", "Suffix"])
+        .args(["--prompt", "guard.md", "--model", "openai/mock-model"])
+        .output()
+        .unwrap();
+    assert_eq!(diverged.status.code(), Some(1), "{diverged:?}");
+    assert!(String::from_utf8_lossy(&diverged.stderr).contains("replay diverged at record"));
     assert_eq!((brave.search_count(), provider.chat_count()), (3, 3));
     assert_eq!(fs::read_to_string(&marker).unwrap(), "outside");
     fs::write(temp.path().join("credentials.vault.toml"), "[").unwrap();
@@ -460,6 +755,7 @@ fn verify_prefix_replay(dir: &Path, journal: &Path, prompt: &Path, server: &Mock
         .arg(journal)
         .arg("--until-after")
         .arg("Step2")
+        .args(["--model", "openai/mock-model"])
         .arg("--dump-store")
         .arg(&replay_snap)
         .arg("--no-user-plugins")
@@ -1025,6 +1321,7 @@ fn seed_usage_runs(dir: &Path, journal: &Path, prompt: &Path, server: &MockOpenA
         .arg(prompt)
         .arg("--until-after")
         .arg("Gather")
+        .args(["--model", "openai/mock-model"])
         .arg("--journal")
         .arg(journal)
         .arg("--no-user-plugins")

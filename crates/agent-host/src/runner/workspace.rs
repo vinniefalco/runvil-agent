@@ -77,7 +77,7 @@ pub(super) struct Application {
     pub(super) host: Arc<Host>,
     servers: Vec<String>,
     pub(super) searched_dirs: Vec<PathBuf>,
-    live: bool,
+    pub(super) live: bool,
     rag: super::rag::Settings,
 }
 
@@ -281,7 +281,12 @@ impl SharedRuntime {
         model.model = broker::non_empty_env("RUNVIL_MODEL");
         model.role_models.clear();
         let model = if startup == Startup::Offline {
-            ModelOptions::default()
+            // Playback can describe the current default without opening the
+            // credential store or providing secrets to installed Plugins.
+            ModelOptions {
+                model: model.model,
+                ..ModelOptions::default()
+            }
         } else {
             model.search_rps = broker::resolve_search_rps(model.search_rps)?;
             self.resolve_options(model, Redactor::default()).await?
@@ -671,15 +676,13 @@ pub(super) async fn resolve(
                 warnings: vec![],
             });
         }
-        if request.journal.replay.is_none() {
-            for (role, target) in &ws.0.roles {
-                if role != "default" || request.model.model.is_none() {
-                    request
-                        .model
-                        .role_models
-                        .entry(role.clone())
-                        .or_insert_with(|| target.clone());
-                }
+        for (role, target) in &ws.0.roles {
+            if role != "default" || request.model.model.is_none() {
+                request
+                    .model
+                    .role_models
+                    .entry(role.clone())
+                    .or_insert_with(|| target.clone());
             }
         }
     }

@@ -21,6 +21,9 @@ use agent_mcp::{ServeOptions, ServerHandle, start_server};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
+#[path = "it/replay.rs"]
+mod replay;
+
 struct MockHttp {
     addr: SocketAddr,
     stop: Arc<AtomicBool>,

@@ -120,7 +120,10 @@ async fn cli_rounds_preserve_aliases_and_avoid_sidecar_leaks_live_and_standalone
             .to_string()
             .contains("first-private-message")
     );
-    assert_eq!(snapshot["rounds"]["records"][0]["alias"], "default");
+    let rounds = &snapshot["rounds"]["records"];
+    assert_eq!(rounds[0]["alias"], "default");
+    assert_eq!(rounds[0]["attribution"]["status"], "answered");
+    assert!(rounds[1].get("attribution").is_none());
     let saved = inspect(
         original.path(),
         &["--rounds", "--details", "--manifest", "--sources"],
@@ -179,6 +182,15 @@ fn check_rounds(dir: &Path, rounds: &Value) {
     assert_eq!(rounds["returned"], 2);
     let second = &rounds["records"][1];
     assert_eq!(second["alias"], "strong");
+    assert_eq!(
+        second["attribution"],
+        json!({
+            "provider": "openai",
+            "requested_model": "mock-model",
+            "reported_model": "mock-model",
+            "status": "answered",
+        })
+    );
     let request = &second["request"];
     assert_eq!(request["binding"]["alias"], "strong");
     assert_eq!(request["binding"]["id"]["server"], "openai");
@@ -200,6 +212,14 @@ fn check_rounds(dir: &Path, rounds: &Value) {
     assert!(!both["events"].to_string().contains("private-reasoning"));
     assert!(!stdout(dir, &["inspect", "1", "--events"]).contains("private-reasoning"));
     let seq = second["seq"].to_string();
+    let Some(request_seq) = second["seq"].as_u64() else {
+        panic!("missing request sequence: {second}");
+    };
+    let cut = (request_seq + 1).to_string();
+    let pending = inspect(dir, &["--rounds", "--at", &cut, "--tail", "1"]);
+    let pending = &pending["rounds"]["records"][0];
+    assert_eq!(pending["seq"], second["seq"]);
+    assert!(pending.get("attribution").is_none());
     let detail = inspect(dir, &["--details", "--from-seq", &seq, "--limit", "1"]);
     assert_eq!(detail["details"]["records"][0]["detail"]["Chat"], *request);
     assert_eq!(
@@ -221,7 +241,8 @@ fn check_rounds(dir: &Path, rounds: &Value) {
         ],
     );
     for field in [
-        &small["manifest"]["models"],
+        &small["manifest"]["packs"],
+        &small["rounds"]["records"][0]["attribution"],
         &small["rounds"]["records"][0]["request"]["binding"],
         &small["details"]["records"][0]["payload"],
         &small["details"]["records"][0]["detail"],

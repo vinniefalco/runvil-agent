@@ -3,6 +3,7 @@
 use std::process::Command;
 
 use runvil_journal::ForkPoint;
+use runvil_types::{InferenceBroker as _, ModelRole};
 use tempfile::TempDir;
 
 use super::*;
@@ -91,7 +92,7 @@ fn check_provider_key(expected: &str) {
         }
         let resolved = result.unwrap();
         assert_eq!(
-            resolved.routes.trace_origin().as_deref(),
+            resolved.model_origin.as_deref(),
             Some("https://test.invalid")
         );
         assert_eq!(redactor.redact_str(expected), "[REDACTED]");
@@ -134,34 +135,137 @@ fn fresh_runs_require_a_direct_selection_only_when_live() {
         .insert("fast".into(), "unsloth/quick".into());
     let role_only = resolve(&options, None).unwrap();
     let selection = role_only.broker.model_selection();
-    let fast = &selection.role_models[&runvil_types::ModelRole::Fast];
+    let fast = &selection.role_models[&ModelRole::Fast];
     assert_eq!((fast.server(), fast.name()), ("unsloth", "quick"));
+    let (roles, _) = broker::local_models(&options, None, &options.role_models).unwrap();
+    assert_eq!(roles[&ModelRole::Default].id(), fast);
 
     options.offline = true;
     options.brave_key = Some("ignored-key".into());
     options.stored_brave_url = Some("invalid".into());
     let offline = resolve(&options, Some("openai/needs-a-key")).unwrap();
-    assert!(matches!(offline.routes, metadata::Routes::Offline));
+    assert!(offline.model_origin.is_none());
     assert!(offline.web_search.is_none());
     assert!(offline.broker.model_selection().role_models.is_empty());
 }
 
-#[test]
-fn incompatible_archived_routes_are_never_reinterpreted_as_direct() {
-    let models = (BTreeMap::new(), runvil_types::ModelCatalog::empty());
-    for kind in ["gateway", "unknown", "direct"] {
-        let agent = serde_json::json!({
-            "version": 1,
-            "routes": {
-                "kind": kind,
-                "targets": [],
-                "endpoint": {"origin":"https://old.invalid", "route_id":"saved"}
-            }
-        });
-        let error = metadata::Routes::restore(&agent, &models, &ModelOptions::default())
-            .err()
+#[tokio::test]
+async fn full_playback_describes_current_selections_without_opening_the_vault() {
+    if !isolated(
+        "full_playback_describes_current_selections_without_opening_the_vault",
+        &[("RUNVIL_MODEL", "openai/from-env")],
+    ) {
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+    let prompt = dir.path().join("catalog.md");
+    std::fs::write(
+        &prompt,
+        "---\nname: catalog\ndescription: Local catalog\nrunvil: 0\n---\n\n## Run\n\n```lua\nassert(#models.available() == 1)\nreturn 'ok'\n```\n",
+    )
+    .unwrap();
+    let mut request = RunRequest::file(&prompt);
+    request.plugins.no_default = true;
+    request.journal.journal = Some(dir.path().join("catalog.db"));
+    request.model.model = Some("unsloth/original".into());
+    request
+        .resolve_credentials(&runvil_keys::KeyStore::in_memory(), true)
+        .unwrap();
+    let RunOutcome::Completed {
+        run_id: Some(parent_run_id),
+        ..
+    } = execute(request.clone()).await.unwrap()
+    else {
+        panic!("expected recording");
+    };
+    let runtime = SharedRuntime::new().with_run_credentials(false, Some(prompt));
+    request.prompt = None;
+    request.model.endpoints.clear();
+    request.journal.replay = Some(ReplaySpec {
+        parent_run_id,
+        fork_point: ForkPoint::PauseOrEnd,
+    });
+    for model in [None, Some("google/explicit")] {
+        request.model.model = model.map(str::to_owned);
+        let result = runtime.execute(request.clone()).await.unwrap();
+        assert!(matches!(result, RunOutcome::Completed { .. }));
+    }
+    assert!(runtime.default_broker.try_lock().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn replay_and_fresh_runs_share_workspace_and_request_precedence() {
+    if !isolated(
+        "replay_and_fresh_runs_share_workspace_and_request_precedence",
+        &[("RUNVIL_MODEL", "unsloth/environment")],
+    ) {
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("main.md"), "entry").unwrap();
+    std::fs::write(
+        dir.path().join("runvil.toml"),
+        "[models]\ndefault = 'unsloth/workspace'\nfast = 'unsloth/workspace-fast'\n",
+    )
+    .unwrap();
+    let mut options = ModelOptions {
+        stored_role_models: BTreeMap::from([
+            ("strong".into(), "unsloth/stored".into()),
+            ("fast".into(), "unsloth/stored-fast".into()),
+        ]),
+        ..Default::default()
+    };
+    options
+        .resolve_credentials(&runvil_keys::KeyStore::in_memory(), true)
+        .unwrap();
+    let runtime = SharedRuntime::new()
+        .start(
+            PluginOptions {
+                no_default: true,
+                ..Default::default()
+            },
+            options,
+            Startup::Continuation,
+        )
+        .await
+        .unwrap();
+    let ws = runtime.open_workspace(dir.path()).await.unwrap();
+    let replay = ReplaySpec {
+        parent_run_id: RunId::from_raw(1),
+        fork_point: ForkPoint::PauseOrEnd,
+    };
+    for spec in [None, Some(replay)] {
+        for (model, expected) in [(None, "workspace"), (Some("unsloth/request"), "request")] {
+            let mut request = ws.prompt("main.md");
+            request.journal.replay.clone_from(&spec);
+            request.model.model = model.map(str::to_owned);
+            request
+                .model
+                .role_models
+                .insert("fast".into(), "unsloth/request-fast".into());
+            workspace::resolve(&runtime, &mut request, &mut None)
+                .await
+                .unwrap();
+            let raw = runtime.default_model(&request.model);
+            let options = runtime
+                .resolve_options(request.model, Redactor::default())
+                .await
+                .unwrap();
+            let (roles, catalog) =
+                broker::local_models(&options, raw.as_deref(), &options.role_models).unwrap();
+            let broker = broker::prepare_broker(
+                &options,
+                raw.as_deref(),
+                &mut Redactor::default(),
+                &runtime,
+                None,
+            )
             .unwrap();
-        assert_eq!(error.facts[&ErrorFact::Reason], "replay_route");
+            assert_eq!(catalog, broker.local_catalog());
+            assert_eq!(roles[&ModelRole::Default].id().name(), expected);
+            assert_eq!(roles[&ModelRole::Fast].id().name(), "request-fast");
+            assert_eq!(roles[&ModelRole::Strong].id().name(), "stored");
+        }
     }
 }
 

@@ -172,7 +172,7 @@ pub(crate) fn list_tools() -> Value {
             tool_def(
                 "runvil_replay",
                 "Prefix-Replay Recorded Run",
-                "Replay the saved prompt graph and catalog up to a cutoff, then continue live. Pass prompt to run an edited graph instead.",
+                "Reuse recorded decisions and answers up to the cutoff, then continue with current services. Pass prompt for edits or omit it to use archived sources. models.available() reads the current local catalog.",
                 hints_run_workflow(),
                 replay_schema(),
             ),
@@ -273,7 +273,7 @@ fn run_schema() -> Value {
             "include_dirs": { "type": "array", "items": { "type": "string" }, "description": "Additional prompt search directories." },
             "model": { "type": "string", "description": "Select endpoint/model, for example openai/gpt-5. Live runs require a model or role binding from arguments or configuration." },
             "roles": { "type": "object", "description": "Map default/strong/fast/small/creative to endpoint/model. A role can be supplied without a model override." },
-            "offline": { "type": "boolean", "description": "Disable live inference and Brave search." },
+            "offline": { "type": "boolean", "description": OFFLINE_HELP },
             "no_keyring": { "type": "boolean", "description": "Must match daemon startup policy. Omit for normal use." },
             "timeout": { "type": "integer", "description": "Optional hard wall-clock timeout in seconds (omit for multi-hour runs)." },
             "wait_seconds": { "type": "integer", "description": "Inline wait budget in seconds before returning background job_id (default 25, 0..=120)." },
@@ -287,6 +287,10 @@ fn run_schema() -> Value {
     })
 }
 
+const OFFLINE_HELP: &str = "Disable live inference, Brave search and outbound MCP calls. Recorded answers still play back.";
+const REPLAY_MODEL_HELP: &str = "Set the default endpoint/model for new requests. The current provider may receive prior conversation content.";
+const REPLAY_ROLES_HELP: &str = "Map roles such as fast to endpoint/model for new requests. Omit to use current workspace and daemon defaults.";
+
 fn replay_schema() -> Value {
     json!({
         "type": "object",
@@ -294,18 +298,18 @@ fn replay_schema() -> Value {
             "run_id": { "type": "integer", "description": "Recorded parent run id from the journal." },
             "prompt": { "type": "string", "description": "Explicit edited prompt path. Omit to use the archived sources." },
             "workdir": { "type": "string", "description": "Repeat to mount this directory at / for tools and resolve relative paths." },
-            "offline": { "type": "boolean", "description": "Replay recorded answers and disable live inference and Brave search." },
+            "offline": { "type": "boolean", "description": OFFLINE_HELP },
             "no_keyring": { "type": "boolean", "description": "Must match daemon startup policy. Omit for normal use." },
             "input": { "description": "Optional JSON object or text input override." },
             "journal": { "type": "string", "description": "SQLite journal path." },
             "until_before": { "type": "string", "description": "Replay prefix up to before this section name." },
             "until_after": { "type": "string", "description": "Replay prefix up to after this section name." },
-            "until_seq": { "type": "integer", "description": "Replay prefix up to this record sequence number." },
+            "until_seq": { "type": "integer", "description": "Reuse the first N records. Zero repeats all work, including writes." },
             "stop_before": { "type": "string", "description": "Pause before the named section." },
             "stop_after": { "type": "string", "description": "Pause after the named section." },
             "dump_store": { "type": "string", "description": "Directory to dump store/VFS snapshot." },
-            "model": { "type": "string", "description": "Must match the recorded default unless replay starts at record zero." },
-            "roles": { "type": "object", "description": "Must match recorded roles unless replay starts at record zero." },
+            "model": { "type": "string", "description": REPLAY_MODEL_HELP },
+            "roles": { "type": "object", "description": REPLAY_ROLES_HELP },
             "timeout": { "type": "integer", "description": "Optional wall-clock timeout in seconds." },
             "wait_seconds": { "type": "integer", "description": "Inline wait budget in seconds (default 25, 0..=120)." }
         },
@@ -320,13 +324,13 @@ fn step_schema() -> Value {
             "run_id": { "type": "integer", "description": "Recorded parent run id to step from." },
             "prompt": { "type": "string", "description": "Explicit edited prompt path. Omit to use the archived sources." },
             "workdir": { "type": "string", "description": "Repeat to mount this directory at / for tools and resolve relative paths." },
-            "offline": { "type": "boolean", "description": "Replay recorded answers and disable live inference and Brave search." },
+            "offline": { "type": "boolean", "description": OFFLINE_HELP },
             "no_keyring": { "type": "boolean", "description": "Must match daemon startup policy. Omit for normal use." },
             "effect": { "type": "boolean", "description": "When true, step one effect answer instead of one section." },
             "journal": { "type": "string", "description": "SQLite journal path." },
             "dump_store": { "type": "string", "description": "Directory to dump store/VFS snapshot." },
-            "model": { "type": "string", "description": "Must match the recorded default for a nonempty prefix." },
-            "roles": { "type": "object", "description": "Must match recorded roles for a nonempty prefix." },
+            "model": { "type": "string", "description": REPLAY_MODEL_HELP },
+            "roles": { "type": "object", "description": REPLAY_ROLES_HELP },
             "timeout": { "type": "integer", "description": "Optional wall-clock timeout in seconds." },
             "wait_seconds": { "type": "integer", "description": "Inline wait budget in seconds (default 25, 0..=120)." }
         },
@@ -341,14 +345,14 @@ fn continue_schema() -> Value {
             "run_id": { "type": "integer", "description": "Paused parent run id to continue." },
             "prompt": { "type": "string", "description": "Explicit edited prompt path. Omit to use the archived sources." },
             "workdir": { "type": "string", "description": "Repeat to mount this directory at / for tools and resolve relative paths." },
-            "offline": { "type": "boolean", "description": "Replay recorded answers and disable live inference and Brave search." },
+            "offline": { "type": "boolean", "description": OFFLINE_HELP },
             "no_keyring": { "type": "boolean", "description": "Must match daemon startup policy. Omit for normal use." },
             "journal": { "type": "string", "description": "SQLite journal path." },
             "stop_before": { "type": "string", "description": "Pause before the named section." },
             "stop_after": { "type": "string", "description": "Pause after the named section." },
             "dump_store": { "type": "string", "description": "Directory to dump store/VFS snapshot." },
-            "model": { "type": "string", "description": "Must match the recorded default for a nonempty prefix." },
-            "roles": { "type": "object", "description": "Must match recorded roles for a nonempty prefix." },
+            "model": { "type": "string", "description": REPLAY_MODEL_HELP },
+            "roles": { "type": "object", "description": REPLAY_ROLES_HELP },
             "timeout": { "type": "integer", "description": "Optional wall-clock timeout in seconds." },
             "wait_seconds": { "type": "integer", "description": "Inline wait budget in seconds (default 25, 0..=120)." }
         },
@@ -365,7 +369,7 @@ fn inspect_schema() -> Value {
             "run_id": { "type": "integer", "description": "Recorded SQLite journal run id to inspect." },
             "journal": { "type": "string", "description": "Pass alone to list recorded runs or with run_id to inspect one. Omit for job_id." },
             "workdir": { "type": "string", "description": "Optional base directory for resolving a relative journal path." },
-            "view": { "type": "string", "enum": ["summary", "usage", "events", "effects", "manifest", "sources", "rounds", "details"], "description": "Default summary. Manifest includes startup metadata and source sizes. Sources returns prompt text, rounds shows model/tool offers, details includes full record payloads. These archive views may contain sensitive content." },
+            "view": { "type": "string", "enum": ["summary", "usage", "events", "effects", "manifest", "sources", "rounds", "details"], "description": "Default summary. Manifest shows startup metadata and source sizes. Sources returns prompt text. Rounds shows requests, tools and recorded answer attribution (provider, requested model, reported model when available, status) through the cutoff. Details includes full record payloads. Archive views may contain sensitive content." },
             "source": { "type": "string", "description": "With view=sources, return only this exact archived finder name." },
             "at": { "type": "integer", "description": "Exclusive record cutoff. Pass the paused result's pause_seq unchanged." },
             "task": { "type": "string", "description": "Optional task id filter (e.g. \"0\" or \"0.1\")." },

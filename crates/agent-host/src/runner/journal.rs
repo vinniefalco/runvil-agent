@@ -3,7 +3,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use runvil::harness::{RunId, RunModels};
+use runvil::harness::RunId;
 use runvil_journal::{ForkPoint, Journal, JournalError, Launch, Session, StopCondition};
 use runvil_types::{Error, ErrorCode, ErrorFact, make_failure_error, with_fact};
 use serde_json::Value;
@@ -44,7 +44,6 @@ pub(super) struct ReplayPreflight {
     pub(super) archived: Option<PromptDiscovery>,
     agent: Value,
     roster: Value,
-    pub(super) model_from_parent: Option<String>,
     pub(super) fallback_args: String,
     pub(super) spec: ReplaySpec,
 }
@@ -96,22 +95,12 @@ pub(super) struct OpenedSession {
 pub(super) struct Pinned {
     pub(super) agent: Value,
     pub(super) roster: Value,
-    pub(super) models: RunModels,
 }
 
 impl Pinned {
     fn from_session(session: &Session, agent: Value, roster: Value) -> Result<Option<Self>, Error> {
-        // Control inputs can precede the first record. A saved empty
-        // catalog is distinct from a fresh selection.
-        match session.recorded_models()? {
-            Some(models) => Ok(Some(Self {
-                agent,
-                roster,
-                models,
-            })),
-            None if session.replayed_prefix_len() == 0 => Ok(None),
-            None => Err(super::metadata::conflict("missing recorded model catalog")),
-        }
+        // Prepared history can include a stop before the first record.
+        Ok(session.replay_ready()?.then_some(Self { agent, roster }))
     }
 }
 
@@ -196,7 +185,6 @@ pub(super) async fn load_replay_preflight(
             .pointer_mut("/packs/roster")
             .map(Value::take)
             .unwrap_or_default(),
-        model_from_parent: parent_info.launch.model,
         fallback_args: parent_info.launch.args,
         spec,
     })

@@ -37,7 +37,7 @@ This prints `Hello, Ada!`. `var` survives section changes. Every linked prompt n
 
 Use `runvil models` for IDs. Live runs need `--model endpoint/model`, `RUNVIL_MODEL` or a role binding such as `--role fast=gemini/gemini-2.5-flash`. For `web/search`, set `BRAVE_API_KEY` or use `runvil auth set brave`. `--offline` disables live inference and Brave search.
 
-Replay reuses recorded answers. New searches use the current CLI rate or the running server’s startup rate. A nonempty replay prefix still pins the recorded deployment.
+Replay reuses recorded answers. New calls use the current models, roles and search service, including the current CLI rate or running server’s startup rate. Earlier conversation content can reach the current provider. Check each round’s `attribution` in inspection to see which provider and model answered.
 
 With `uses: [rag]`, create a shared index before research tasks, add fetched pages and keep each receipt ID. Query with that ID when checking a citation. See `runvil doc rag`. The journal retains source text and results. Lexical mode needs no model. For live hybrid retrieval, Agent uses a local CPU library and a verified cache at `~/.runvil/embeddings`. Online startup verifies and downloads the model in the background. Semantic and hybrid work waits for verification. `RUNVIL_ONNX_RUNTIME` and `RUNVIL_EMBEDDINGS_DIR` override the absolute paths. Preinstall assets before an offline run.
 

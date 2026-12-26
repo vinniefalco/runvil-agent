@@ -112,7 +112,7 @@ return models.infer(review, prose .. "\n\nCaller: " .. (args.text or "world"))
 
 `get` leaves the current model alone. The deployment profile resolves `highest` to an advertised level, available as `review.effort`. On a model with a native token budget, try `thinking_budget = 2048` instead, within its `budget_range`. This requests reasoning tokens, not a fixed spend. Check the deployment's output ceiling and context window separately, especially on smaller local servers.
 
-Add `--journal runs.db` to record. With the returned ID, `runvil inspect 1 --journal runs.db --manifest --rounds --json` shows the saved catalog and model bindings. In newer recordings, compare `requested_options` with resolved `options`. See `runvil doc cli` for the underlying Chat records and replay rules.
+Add `--journal runs.db` to record. With the returned ID, `runvil inspect 1 --journal runs.db --manifest --rounds --json` shows the saved setup and each round’s provider and model when available. Compare `requested_options` with resolved `options`. Replay reuses saved answers and sends new requests to the currently configured services. See `runvil doc cli` for replay rules.
 
 ## Install
 

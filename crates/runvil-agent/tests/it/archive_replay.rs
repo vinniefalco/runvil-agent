@@ -2,7 +2,6 @@
 
 use std::fs;
 use std::io::Write;
-use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -12,7 +11,7 @@ use std::time::Duration;
 use serde_json::Value;
 use tempfile::TempDir;
 
-use crate::common::{MockHttpServer, bin, chat_reply, isolated_bin, read_http_request, usage};
+use crate::common::{MockHttpServer, chat_reply, isolated_bin, read_http_request, usage};
 
 #[test]
 fn reasoning_only_responses_keep_the_finish_reason_in_lua() {
@@ -327,6 +326,78 @@ fn standalone_journal_replays_deleted_graph_and_preserves_edited_fork() {
     assert_eq!(connections.load(Ordering::SeqCst), 0);
 }
 
+#[test]
+fn replay_reads_the_current_local_model_catalog() {
+    let dir = TempDir::new().unwrap();
+    fs::write(
+        dir.path().join("catalog.md"),
+        "\
+---
+name: catalog
+description: Count locally available chat models
+runvil: 0
+---
+
+## Catalog
+
+```lua
+var.count = #models.available('chat')
+```
+
+## Report
+
+```lua
+return tostring(var.count)
+```
+",
+    )
+    .unwrap();
+    let connections = Arc::new(AtomicUsize::new(0));
+    let hits = Arc::clone(&connections);
+    let provider = MockHttpServer::start(move |_| {
+        hits.fetch_add(1, Ordering::SeqCst);
+    });
+    let run = |args: &[&str]| {
+        stdout(
+            isolated_bin(dir.path())
+                .current_dir(dir.path())
+                .env("OPENAI_BASE_URL", format!("http://{}/v1", provider.addr()))
+                .args(args)
+                .args([
+                    "--no-keyring",
+                    "--no-default-plugins",
+                    "--journal",
+                    "catalog.db",
+                ]),
+        )
+    };
+    assert_eq!(
+        run(&[
+            "run",
+            "catalog.md",
+            "--model",
+            "openai/primary",
+            "--role",
+            "fast=openai/secondary",
+        ]),
+        "2\n"
+    );
+
+    // Read the catalog inside the replayed prefix, then report the count
+    // outside it so a changed result does not itself cause divergence.
+    let selected = run(&[
+        "replay",
+        "1",
+        "--until-after",
+        "Catalog",
+        "--model",
+        "openai/primary",
+    ]);
+    let unavailable = run(&["replay", "1", "--until-after", "Catalog", "--offline"]);
+    assert_eq!(connections.load(Ordering::SeqCst), 0);
+    assert_eq!([selected, unavailable], ["1\n", "0\n"]);
+}
+
 const DIRECT_PROMPT: &str = "\
 ---
 name: direct
@@ -337,14 +408,13 @@ runvil: 0
 ## First
 
 ```lua
-assert(#models.available('chat') == 2)
 var.first = models.infer('first')
 ```
 
 ## Second
 
 ```lua
-var.second = models.infer('second:' .. var.first)
+var.second = models.infer(models.get('default'), 'second:' .. var.first)
 ```
 
 ## Third
@@ -371,16 +441,44 @@ fn direct_server(requests: Arc<Mutex<Vec<(String, Value)>>>) -> MockHttpServer {
     })
 }
 
-async fn direct_output(cmd: &mut tokio::process::Command) -> Output {
-    tokio::time::timeout(Duration::from_secs(15), cmd.kill_on_drop(true).output())
-        .await
-        .expect("direct CLI timed out")
-        .unwrap()
+fn assert_direct_redacted(text: &str) {
+    for canary in [
+        "dummy-parent",
+        "dummy-unused",
+        "dummy-rotated",
+        "dummy-replacement",
+        "/original/v1",
+        "/other/v1",
+        "/unused/v1",
+    ] {
+        assert!(!text.contains(canary), "leaked {canary}");
+    }
 }
 
-fn assert_direct_chat((headers, body): &(String, Value), key: &str, prompt: &str) {
+async fn direct_output(cmd: &mut tokio::process::Command) -> Output {
+    let output = tokio::time::timeout(Duration::from_secs(15), cmd.kill_on_drop(true).output())
+        .await
+        .expect("direct CLI timed out")
+        .unwrap();
+    assert_direct_redacted(&String::from_utf8_lossy(&output.stderr));
+    if output.status.success() {
+        let dir = cmd.as_std().get_current_dir().unwrap();
+        let trace = fs::read_to_string(dir.join("direct.jsonl")).unwrap();
+        assert!(trace.contains("run_end"));
+        assert_direct_redacted(&trace);
+    }
+    output
+}
+
+fn assert_direct_chat(
+    (headers, body): &(String, Value),
+    path: &str,
+    model: &str,
+    key: &str,
+    prompt: &str,
+) {
     assert!(
-        headers.starts_with("POST /original/v1/chat/completions "),
+        headers.starts_with(&format!("POST /{path}/v1/chat/completions ")),
         "{headers}"
     );
     let auth = headers.lines().filter_map(|line| {
@@ -389,7 +487,7 @@ fn assert_direct_chat((headers, body): &(String, Value), key: &str, prompt: &str
             .then(|| value.trim())
     });
     assert_eq!(auth.collect::<Vec<_>>(), [format!("Bearer {key}")]);
-    assert_eq!(body["model"], "mock-model");
+    assert_eq!(body["model"], model);
     assert_eq!(body["messages"][0]["content"], prompt);
 }
 
@@ -410,40 +508,22 @@ async fn record_direct_parent(dir: &Path, cmd: &mut tokio::process::Command, unu
     assert!(parent.status.success(), "{parent:?}");
     assert_eq!(parent.stdout, b"answer-3\n");
 
-    let manifest: Value = serde_json::from_str(&stdout(
-        bin()
-            .current_dir(dir)
-            .env("RUNVIL_CREDENTIALS_DIR", dir)
-            .args([
-                "inspect",
-                "1",
-                "--journal",
-                "direct.db",
-                "--manifest",
-                "--json",
-            ]),
-    ))
+    let manifest: Value = serde_json::from_str(&stdout(isolated_bin(dir).current_dir(dir).args([
+        "inspect",
+        "1",
+        "--journal",
+        "direct.db",
+        "--manifest",
+        "--json",
+    ])))
     .unwrap();
-    let agent = &manifest["manifest"]["agent"];
-    assert!(agent.get("provenance").is_none());
-    assert!(agent.get("activation").is_none());
-    let targets = agent["routes"]["targets"].as_array().unwrap();
-    assert_eq!(targets.len(), 2);
-    assert_eq!(targets[0]["server"], "openai");
-    assert_eq!(targets[0]["model"], "unused");
-    assert_eq!(targets[1]["server"], "runpod");
-    assert_eq!(targets[1]["model"], "mock-model");
+    assert_direct_redacted(&manifest.to_string());
+    let agent = manifest["manifest"]["agent"].as_object().unwrap();
+    for field in ["provenance", "routes", "activation"] {
+        assert!(!agent.contains_key(field), "{field}");
+    }
     // Only the parent has the loopback override (loopback permits keyless access).
     assert!(store.remove("openai").unwrap());
-}
-
-async fn assert_deployment_refused(cmd: &mut tokio::process::Command, url: &str) {
-    let refused = direct_output(cmd.env("RUNPOD_BASE_URL", url)).await;
-    assert!(!refused.status.success());
-    assert!(
-        String::from_utf8_lossy(&refused.stderr).contains("deployment changed"),
-        "{refused:?}"
-    );
 }
 
 async fn assert_fast_key_required(cmd: &mut tokio::process::Command, prompt: &Path, edited: &str) {
@@ -452,8 +532,9 @@ async fn assert_fast_key_required(cmd: &mut tokio::process::Command, prompt: &Pa
         "return models.infer(models.get('fast'), ",
     );
     fs::write(prompt, fast).unwrap();
-    let missing = direct_output(cmd.args(["--error-format", "json"])).await;
-    assert!(!missing.status.success());
+    let missing =
+        direct_output(cmd.args(["--role", "fast=openai/unused", "--error-format", "json"])).await;
+    assert_eq!(missing.status.code(), Some(3), "{missing:?}");
     let diagnostic: Value = serde_json::from_slice(&missing.stderr).unwrap();
     assert_eq!(diagnostic["code"], "provider.auth_failed", "{diagnostic}");
     assert_eq!(
@@ -467,12 +548,39 @@ fn direct_cli(dir: &Path, endpoint: &str, args: &[&str]) -> tokio::process::Comm
     cmd.current_dir(dir)
         .env("RUNPOD_BASE_URL", endpoint)
         .args(args)
-        .args(["--no-default-plugins", "--journal", "direct.db"]);
+        .args(["--no-default-plugins", "--journal", "direct.db"])
+        .args(["--trace", "direct.jsonl"]);
     cmd
 }
 
+async fn assert_vault_needed_only_for_live_work(
+    dir: &Path,
+    endpoint: &str,
+    mut fork: tokio::process::Command,
+) {
+    let broken = TempDir::new().unwrap();
+    fs::write(broken.path().join("credentials.vault.toml"), "[").unwrap();
+    for args in [
+        &["replay", "1", "--offline", "--role", "fast=openai/unused"][..],
+        &["replay", "1"],
+    ] {
+        let mut cmd = direct_cli(dir, endpoint, args);
+        let copy = direct_output(cmd.env("RUNVIL_CREDENTIALS_DIR", broken.path())).await;
+        assert!(copy.status.success(), "{copy:?}");
+        assert_eq!(copy.stdout, b"answer-3\n");
+    }
+    let blocked = direct_output(
+        fork.env("RUNVIL_CREDENTIALS_DIR", broken.path())
+            .args(["--error-format", "json"]),
+    )
+    .await;
+    assert_eq!(blocked.status.code(), Some(3), "{blocked:?}");
+    let diagnostic: Value = serde_json::from_slice(&blocked.stderr).unwrap();
+    assert_eq!(diagnostic["code"], "auth.store_error", "{diagnostic}");
+}
+
 #[tokio::test]
-async fn direct_replay_pins_deployment_and_rotates_key_only_for_edited_suffix() {
+async fn direct_replay_uses_current_model_endpoint_and_key_only_for_edited_suffix() {
     let temp = TempDir::new().unwrap();
     let dir = temp.path();
     let prompt = dir.join("direct.md");
@@ -490,26 +598,17 @@ async fn direct_replay_pins_deployment_and_rotates_key_only_for_edited_suffix() 
     {
         let log = requests.lock().unwrap();
         assert_eq!(log.len(), 3);
-        assert_direct_chat(&log[0], "dummy-parent", "first");
-        assert_direct_chat(&log[1], "dummy-parent", "second:answer-1");
-        assert_direct_chat(&log[2], "dummy-parent", "original:answer-1:answer-2");
+        for (request, text) in
+            log.iter()
+                .zip(["first", "second:answer-1", "original:answer-1:answer-2"])
+        {
+            assert_direct_chat(request, "original", "mock-model", "dummy-parent", text);
+        }
     }
 
     // Without --prompt the archive must win even with the edited source on disk.
     let edited = DIRECT_PROMPT.replace("original:", "edited:");
     fs::write(&prompt, &edited).unwrap();
-    let broken = TempDir::new().unwrap();
-    fs::write(broken.path().join("credentials.vault.toml"), "[").unwrap();
-    for args in [
-        &["replay", "1", "--offline", "--role", "fast=openai/unused"][..],
-        &["replay", "1"],
-    ] {
-        let copy = direct_output(cli(args).env("RUNVIL_CREDENTIALS_DIR", broken.path())).await;
-        assert!(copy.status.success(), "{copy:?}");
-        assert_eq!(copy.stdout, b"answer-3\n");
-    }
-    assert_eq!(requests.lock().unwrap().len(), 3);
-
     let fork = || {
         let mut cmd = cli(&[
             "replay",
@@ -519,49 +618,65 @@ async fn direct_replay_pins_deployment_and_rotates_key_only_for_edited_suffix() 
             "--until-after",
             "Second",
         ]);
-        cmd.env("RUNPOD_API_KEY", "dummy-rotated");
+        cmd.env("RUNPOD_API_KEY", "dummy-rotated")
+            .env("RUNVIL_MODEL", "runpod/mock-model");
         cmd
     };
-    // Check that the same broken vault really does block live preparation.
-    let blocked = direct_output(
-        fork()
-            .env("RUNVIL_CREDENTIALS_DIR", broken.path())
-            .args(["--error-format", "json"]),
-    )
-    .await;
-    assert!(!blocked.status.success());
-    let diagnostic: Value = serde_json::from_slice(&blocked.stderr).unwrap();
-    assert_eq!(diagnostic["code"], "auth.store_error", "{diagnostic}");
+    assert_vault_needed_only_for_live_work(dir, &endpoint, fork()).await;
     assert_eq!(requests.lock().unwrap().len(), 3);
 
-    let child = direct_output(&mut fork()).await;
-    assert!(child.status.success(), "{child:?}");
-    assert_eq!(child.stdout, b"answer-4\n");
-    {
+    let text = "edited:answer-1:answer-2";
+    for (count, path, model) in [(4, "original", "mock-model"), (5, "other", "current")] {
+        let mut cmd = fork();
+        if path == "other" {
+            cmd.env(
+                "RUNPOD_BASE_URL",
+                format!("http://{}/other/v1", server.addr()),
+            )
+            .args(["--model", "runpod/current"]);
+        }
+        let child = direct_output(&mut cmd).await;
+        assert!(child.status.success(), "{child:?}");
+        assert_eq!(child.stdout, format!("answer-{count}\n").as_bytes());
         let log = requests.lock().unwrap();
-        assert_eq!(log.len(), 4);
-        assert_direct_chat(&log[3], "dummy-rotated", "edited:answer-1:answer-2");
+        assert_eq!(log.len(), count);
+        assert_direct_chat(&log[count - 1], path, model, "dummy-rotated", text);
     }
 
-    assert_deployment_refused(&mut fork(), &format!("http://{}/other/v1", server.addr())).await;
-    // Leave this listener unserviced. A TCP connection would still be queued
-    // after the process exits, even if it never wrote a request.
-    let other = TcpListener::bind("127.0.0.1:0").unwrap();
-    let changed = format!("http://{}/original/v1", other.local_addr().unwrap());
-    assert_deployment_refused(&mut fork(), &changed).await;
-    other.set_nonblocking(true).unwrap();
-    assert_eq!(
-        other.accept().unwrap_err().kind(),
-        std::io::ErrorKind::WouldBlock
-    );
+    let replacements = Arc::new(Mutex::new(Vec::new()));
+    let other = direct_server(Arc::clone(&replacements));
+    let reroute = || {
+        let mut cmd = fork();
+        cmd.env(
+            "OPENAI_BASE_URL",
+            format!("http://{}/other/v1", other.addr()),
+        )
+        .env("OPENAI_API_KEY", "dummy-replacement")
+        .args(["--role", "default=openai/replacement"]);
+        cmd
+    };
+    let child = direct_output(&mut reroute()).await;
+    assert!(child.status.success(), "{child:?}");
+    assert_eq!(child.stdout, b"answer-1\n");
+    {
+        let log = replacements.lock().unwrap();
+        assert_eq!(log.len(), 1);
+        assert_direct_chat(&log[0], "other", "replacement", "dummy-replacement", text);
+    }
 
     assert_fast_key_required(&mut fork(), &prompt, &edited).await;
-    fs::write(&prompt, edited.replace("second:", "diverged:")).unwrap();
-    let diverged = direct_output(&mut fork()).await;
-    assert!(!diverged.status.success());
-    assert!(
-        String::from_utf8_lossy(&diverged.stderr).contains("replay diverged at record"),
-        "{diverged:?}"
-    );
-    assert_eq!(requests.lock().unwrap().len(), 4);
+    for changed in [
+        edited.replace("second:", "diverged:"),
+        edited.replace("get('default')", "get('default', {max_tokens = 32})"),
+    ] {
+        fs::write(&prompt, changed).unwrap();
+        let diverged = direct_output(&mut reroute()).await;
+        assert_eq!(diverged.status.code(), Some(1), "{diverged:?}");
+        assert!(
+            String::from_utf8_lossy(&diverged.stderr).contains("replay diverged at record"),
+            "{diverged:?}"
+        );
+        assert_eq!(requests.lock().unwrap().len(), 5);
+        assert_eq!(replacements.lock().unwrap().len(), 1);
+    }
 }

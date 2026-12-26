@@ -9,15 +9,16 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use harness_client::{DEFAULT_BRAVE_BASE_URL, RateLimit, WebSearchResource};
+use runvil::harness::RunModels;
 use runvil_client::{Broker, BrokerConfig, BrokerPool, Endpoint};
 use runvil_journal::JournalError;
 use runvil_types::{
     Error, ErrorCode, ErrorFact, InferenceBroker, ModelId, ModelRole, OfflineBroker, SecretString,
     with_fact,
 };
+use url::Url;
 
 use super::live::CredentialPolicy;
-use super::metadata::{EndpointId, Routes, Target, conflict};
 use super::plugin_sets::{HostScopeId, PluginSets};
 use crate::progress::RunCancel;
 use crate::redact::Redactor;
@@ -164,7 +165,7 @@ impl fmt::Debug for ModelOptions {
 }
 
 impl ModelOptions {
-    // Freeze the same inputs for both the recorded route and the live call.
+    // Standalone callers use the environment at the first live lookup.
     pub(super) fn capture_brave_env(&mut self, read: impl Fn(&str) -> Option<String>) {
         self.brave_key = self.brave_key.take().or_else(|| read("BRAVE_API_KEY"));
         self.stored_brave_url =
@@ -174,7 +175,7 @@ impl ModelOptions {
 
 pub(super) struct BrokerResolution {
     pub(super) broker: Arc<dyn InferenceBroker>,
-    pub(super) routes: Routes,
+    pub(super) model_origin: Option<String>,
     pub(super) web_search: Option<WebSearchResource>,
 }
 
@@ -187,31 +188,24 @@ pub(super) fn resolve_broker(
     default: Option<tokio::sync::MutexGuard<'_, Option<Arc<Broker>>>>,
     cancel: Option<&RunCancel>,
 ) -> Result<BrokerResolution, Error> {
-    let cli_roles = parse_role_entries(&options.role_models)?;
     if options.offline {
+        parse_role_entries(&options.role_models)?;
         return Ok(BrokerResolution {
             broker: Arc::new(OfflineBroker),
-            routes: Routes::Offline,
+            model_origin: None,
             web_search: None,
         });
     }
 
-    let stored_roles = parse_role_entries(&options.stored_role_models)?;
-    let config = direct_config(options, raw_model, &cli_roles, &stored_roles)?;
     let current = default.as_deref().and_then(Option::as_ref);
-    let broker = runtime.pool.prepare(config, current)?;
-    let mut targets = Vec::new();
-    for (slug, id, endpoint) in broker.routes() {
-        if let Some(key) = endpoint.key() {
-            redactor.add_secret(key.expose_secret());
-        }
-        targets.push(Target::new(slug, id, endpoint)?);
-    }
+    let broker = prepare_broker(options, raw_model, redactor, runtime, current)?;
+    // API paths can contain secrets. Trace only the validated HTTP(S) origin.
+    let model_origin = broker
+        .routes()
+        .next()
+        .and_then(|(_, _, endpoint)| Url::parse(endpoint.base_url().url()).ok())
+        .map(|url| url.origin().ascii_serialization());
     let web_search = direct_search(options, search_rps, redactor)?;
-    let brave = web_search
-        .as_ref()
-        .map(|_| EndpointId::brave(options))
-        .transpose()?;
     // Publish only after every part of this run's configuration succeeded.
     if let Some(mut slot) = default {
         let next = Arc::clone(&broker);
@@ -224,9 +218,53 @@ pub(super) fn resolve_broker(
     }
     Ok(BrokerResolution {
         broker,
-        routes: Routes::Direct { targets, brave },
+        model_origin,
         web_search,
     })
+}
+
+pub(super) fn prepare_broker(
+    options: &ModelOptions,
+    raw_model: Option<&str>,
+    redactor: &mut Redactor,
+    runtime: &SharedRuntime,
+    current: Option<&Arc<Broker>>,
+) -> Result<Arc<Broker>, Error> {
+    let config = direct_config(options, raw_model, &options.role_models, Resolution::Live)?;
+    let broker = runtime.pool.prepare(config, current)?;
+    for (_, _, endpoint) in broker.routes() {
+        if let Some(key) = endpoint.key() {
+            redactor.add_secret(key.expose_secret());
+        }
+    }
+    Ok(broker)
+}
+
+/// Match the Harness's default: explicit role, selected model, then first entry.
+pub(super) fn local_models(
+    defaults: &ModelOptions,
+    raw_model: Option<&str>,
+    roles: &BTreeMap<String, String>,
+) -> Result<RunModels, Error> {
+    let config = direct_config(defaults, raw_model, roles, Resolution::Local)?;
+    let (selection, catalog) = config.local_models()?;
+    let mut resolved = BTreeMap::new();
+    for (role, id) in selection.role_models {
+        if let Some(info) = catalog.get(&id) {
+            resolved.insert(role, info.clone());
+        }
+    }
+    if let Some(default) = selection
+        .selected_model
+        .as_ref()
+        .and_then(|id| catalog.get(id))
+        .or_else(|| catalog.models().first())
+    {
+        resolved
+            .entry(ModelRole::Default)
+            .or_insert_with(|| default.clone());
+    }
+    Ok((resolved, catalog))
 }
 
 pub(super) fn parse_role_entries(
@@ -256,22 +294,48 @@ pub(super) fn parse_role_entries(
     Ok(out)
 }
 
+#[derive(Clone, Copy)]
+enum Resolution {
+    Local,
+    Live,
+}
+
 fn direct_config(
     options: &ModelOptions,
     raw_model: Option<&str>,
-    cli_roles: &[(ModelRole, String)],
-    stored_roles: &[(ModelRole, String)],
+    role_models: &BTreeMap<String, String>,
+    resolution: Resolution,
 ) -> Result<BrokerConfig, Error> {
-    let stored = stored_roles
-        .iter()
-        .filter(|(role, _)| !cli_roles.iter().any(|(r, _)| r == role));
-    let selectors = raw_model.into_iter().chain(
-        cli_roles
-            .iter()
-            .chain(stored.clone())
-            .map(|(_, slug)| slug.as_str()),
-    );
-    let mut config = fresh_config(options, selectors)?;
+    let cli_roles = parse_role_entries(role_models)?;
+    let stored_roles = parse_role_entries(&options.stored_role_models)?;
+    let stored = stored_roles.iter().filter(|(role, _)| {
+        (*role != ModelRole::Default || raw_model.is_none())
+            && !cli_roles.iter().any(|(r, _)| r == role)
+    });
+    let mut config = match resolution {
+        Resolution::Local => {
+            // Keep custom names, dialects and deployment roots. Core can
+            // describe built-ins without reading environment keys or a vault.
+            let endpoints = options.endpoints.iter().map(|ep| {
+                Endpoint::new(
+                    ep.id(),
+                    Arc::clone(ep.provider()),
+                    ep.base_url().clone(),
+                    None,
+                )
+            });
+            BrokerConfig::new(endpoints.collect::<Result<_, _>>()?)
+        }
+        Resolution::Live => {
+            let selectors = raw_model.into_iter().chain(
+                cli_roles
+                    .iter()
+                    .chain(stored.clone())
+                    .map(|(_, slug)| slug.as_str()),
+            );
+            fresh_config(options, selectors)?
+        }
+    };
     if let Some(slug) = raw_model {
         check_endpoint_url(options, slug)?;
         config = config.with_model(slug);
@@ -281,12 +345,22 @@ fn direct_config(
     for (role, slug) in stored {
         // Skip an unavailable optional role only if another route works.
         // A conflicting endpoint or deployment must always fail the run.
-        if let Err(err) = inspect_route(options, &config, slug) {
+        let check = match resolution {
+            Resolution::Live => inspect_route(options, &config, slug).map(|_| ()),
+            Resolution::Local => check_endpoint_url(options, slug).and_then(|()| {
+                config
+                    .clone()
+                    .with_role(*role, slug)
+                    .local_models()
+                    .map(|_| ())
+            }),
+        };
+        if let Err(err) = check {
             if *role == ModelRole::Default
                 || err
                     .facts
                     .get(&ErrorFact::Reason)
-                    .is_some_and(|r| r == "replay_route")
+                    .is_some_and(|r| r == "ambiguous_route")
             {
                 return Err(err);
             }
@@ -297,8 +371,8 @@ fn direct_config(
         has_selection = true;
     }
     for (role, slug) in cli_roles {
-        check_endpoint_url(options, slug)?;
-        config = config.with_role(*role, slug);
+        check_endpoint_url(options, &slug)?;
+        config = config.with_role(role, slug);
     }
     if !has_selection {
         return Err(fallback.unwrap_or_else(|| Error::setup(
@@ -361,28 +435,6 @@ pub(super) fn snapshot_endpoints<'a>(
         }
     }
     Ok(endpoints)
-}
-
-pub(super) fn pinned_direct(
-    target: &Target,
-    options: &ModelOptions,
-    redactor: &mut Redactor,
-    runtime: &SharedRuntime,
-) -> Result<Arc<dyn InferenceBroker>, Error> {
-    let slug = target.slug()?;
-    // The first authorized live operation froze all endpoints, including
-    // missing credentials. Never consult the environment again for a role.
-    let config = limited_config(options.endpoints.clone());
-    let (endpoint, id) = inspect_route(options, &config, &slug)?;
-    if let Some(key) = endpoint.key() {
-        redactor.add_secret(key.expose_secret());
-    }
-    if Target::new(&slug, &id, &endpoint)? != *target {
-        return Err(conflict(
-            "direct endpoint, provider, dialect or deployment changed",
-        ));
-    }
-    Ok(runtime.pool.prepare(config.with_model(slug), None)?)
 }
 
 fn inspect_route(
@@ -556,7 +608,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn fresh_and_pinned_keep_agent_limits_and_recovery_facts() {
+    async fn fresh_and_deferred_keep_agent_limits_and_recovery_facts() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let resolved = runvil_keys::KeyStore::in_memory()
             .resolver()
@@ -586,16 +638,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(redactor.redact_str("secret-echo"), "[REDACTED]");
-        let Routes::Direct { targets, .. } = &fresh.routes else {
-            panic!("expected direct routing");
-        };
-        let selected = fresh.broker.model_selection().selected_model.unwrap();
-        let target = targets.iter().find(|t| t.matches(&selected)).unwrap();
-        let pinned = pinned_direct(target, &options, &mut redactor, &runtime).unwrap();
-        assert_eq!(pinned.models().await.unwrap().models().len(), 1);
+        let deferred: Arc<dyn InferenceBroker> = prepare_broker(
+            &options,
+            Some("openai/team/model"),
+            &mut redactor,
+            &runtime,
+            None,
+        )
+        .unwrap();
+        assert_eq!(deferred.local_catalog().models().len(), 2);
         for (broker, slug) in [
             (fresh.broker, "OPENAI/team/model"),
-            (pinned, "openai/team/model"),
+            (deferred, "openai/team/model"),
         ] {
             let rejected = b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 11\r\n\r\nsecret-echo";
             let error = request_error(&*broker, &listener, 0, rejected).await;
@@ -673,8 +727,8 @@ mod tests {
     }
 
     #[test]
-    fn pinned_runpod_rejects_malformed_and_changed_archived_deployments() {
-        let options = ModelOptions {
+    fn current_runpod_deployments_must_be_valid_and_unambiguous() {
+        let mut options = ModelOptions {
             endpoints: runvil_keys::KeyStore::in_memory()
                 .resolver()
                 .environment_only()
@@ -684,21 +738,40 @@ mod tests {
                 .endpoints,
             ..Default::default()
         };
-        let slug = "runpod/a/team/model";
-        let config = limited_config(options.endpoints.clone());
-        let (endpoint, id) = inspect_route(&options, &config, slug).unwrap();
-        let target = Target::new(slug, &id, &endpoint).unwrap();
-        let mut saved = serde_json::to_value(target).unwrap();
-        assert_eq!(saved["deployment"], "a");
-        assert_eq!(saved["model"], "team/model");
         let runtime = SharedRuntime::new();
-        for deployment in ["", "../a", "a/b", "b"] {
-            saved["deployment"] = deployment.into();
-            let changed = serde_json::from_value(saved.clone()).unwrap();
-            let error = pinned_direct(&changed, &options, &mut Redactor::default(), &runtime)
-                .err()
-                .unwrap();
-            assert_eq!(error.facts[&ErrorFact::Reason], "replay_route");
+        let live = |options: &ModelOptions, slug: &str| {
+            prepare_broker(
+                options,
+                Some(slug),
+                &mut Redactor::default(),
+                &runtime,
+                None,
+            )
+        };
+        let local = |options: &ModelOptions, slug: &str| {
+            local_models(options, Some(slug), &options.role_models)
+        };
+        for slug in ["runpod//team/model", "runpod/../model", "runpod/model"] {
+            assert!(local(&options, slug).is_err());
+            assert!(live(&options, slug).is_err());
         }
+        let slug = "runpod/a/team/model";
+        let (roles, _) = local(&options, slug).unwrap();
+        let id = roles[&ModelRole::Default].id();
+        assert_eq!(id.name(), "team/model");
+        assert_eq!(
+            live(&options, slug)
+                .unwrap()
+                .model_selection()
+                .selected_model
+                .as_ref(),
+            Some(id)
+        );
+
+        options
+            .stored_role_models
+            .insert("fast".into(), "runpod/b/team/model".into());
+        assert!(local(&options, slug).is_err());
+        assert!(live(&options, slug).is_err());
     }
 }

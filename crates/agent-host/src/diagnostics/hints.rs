@@ -137,10 +137,15 @@ fn classify_host_or_provider_reason(
                 "Run `runvil auth status` to inspect the credential store or disable keyring access.",
             ),
         )),
-        "replay_route" => Some((
+        "replay_policy" => Some((
             ExitKind::UsageOrCheck,
-            String::from("journal.route_conflict"),
-            String::from("Supply the recorded endpoint and roles or fork at record zero."),
+            String::from("journal.policy_conflict"),
+            String::from("Check the recording, workspace permissions and workdir."),
+        )),
+        "ambiguous_route" => Some((
+            ExitKind::Provider,
+            String::from("provider.config"),
+            String::from("Give each deployment a distinct endpoint name or model ID."),
         )),
         "provider_auth" => Some((
             ExitKind::Provider,

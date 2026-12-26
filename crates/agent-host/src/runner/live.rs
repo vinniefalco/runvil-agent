@@ -2,7 +2,6 @@
 
 mod continuation;
 
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -12,14 +11,12 @@ use runvil::harness::{HostResources, LiveServices, RunModels, RunRecorder};
 use runvil::vfs::{AcquireContext, ExecId, RealBackend, Vfs, VfsAccess, VfsError, VfsRef};
 use runvil_journal::Session;
 use runvil_keys::KeyStore;
-use runvil_types::{
-    BoxFuture, Error, ErrorCode, ErrorFact, InferenceBroker, ModelId, ToolId, with_fact,
-};
+use runvil_types::{BoxFuture, Error, ErrorCode, ErrorFact, InferenceBroker, ToolId, with_fact};
 use tokio::sync::OnceCell;
 
 use self::continuation::Continuation;
 use super::broker::{self, BrokerResolution};
-use super::metadata::{EndpointId, Routes, conflict};
+use super::metadata::conflict;
 use super::{ExecEnv, ModelOptions, Redactor, RunCancel, SharedRuntime};
 
 #[derive(Clone)]
@@ -136,13 +133,8 @@ impl SharedRuntime {
 }
 
 pub(super) enum Routing {
-    Fresh {
-        resolved: Box<BrokerResolution>,
-    },
-    Deferred {
-        services: Arc<Services>,
-        selected_model: Option<ModelId>,
-    },
+    Fresh { resolved: Box<BrokerResolution> },
+    Deferred { services: Arc<Services> },
 }
 
 impl Routing {
@@ -150,22 +142,16 @@ impl Routing {
         let runtime = &env.hooks.runtime;
         let search_rps = runtime.search_rate(env.request.model.search_rps)?;
         if let Some(pinned) = &env.jstate.pinned {
-            let options = &env.request.model;
-            let (routes, selected_model) = Routes::restore(&pinned.agent, &pinned.models, options)?;
             let continuation = Continuation::for_run(env, &pinned.roster).await?;
             let services = Arc::new(Services::new(
                 runtime.clone(),
-                options.clone(),
+                env.request.model.clone(),
+                env.assets.raw_model.clone(),
                 env.redactor.clone(),
-                routes,
                 search_rps,
-                &pinned.models,
                 continuation,
             ));
-            return Ok(Self::Deferred {
-                services,
-                selected_model,
-            });
+            return Ok(Self::Deferred { services });
         }
         let resolved = runtime
             .fresh(
@@ -182,10 +168,11 @@ impl Routing {
         })
     }
 
-    pub(super) fn routes(&self) -> &Routes {
+    pub(super) fn trace_origin(&self) -> Option<String> {
         match self {
-            Self::Fresh { resolved } => &resolved.routes,
-            Self::Deferred { services, .. } => &services.routes,
+            Self::Fresh { resolved } => resolved.model_origin.clone(),
+            // The Driver has not requested a live broker at trace startup.
+            Self::Deferred { .. } => None,
         }
     }
 
@@ -196,7 +183,7 @@ impl Routing {
                 let current = resolved.web_search.clone();
                 harness_client::provide_web_search(&mut resources, move || current.clone())
             }
-            Self::Deferred { services, .. } => {
+            Self::Deferred { services } => {
                 let live = Arc::clone(services);
                 harness_client::provide_web_search(&mut resources, move || {
                     live.search.get()?.as_ref().ok().cloned()
@@ -215,14 +202,9 @@ impl Routing {
     ) -> Result<RunSetup, Error> {
         let timer = Arc::new(TokioTimer);
         match self {
-            Self::Deferred {
-                services,
-                selected_model,
-            } => {
+            Self::Deferred { services } => {
                 let session = session.ok_or_else(|| conflict("missing replay session"))?;
-                let mut setup = session.setup_deferred(services, timer)?;
-                setup.selected_model = selected_model;
-                Ok(setup)
+                session.setup_deferred(services, timer)
             }
             Self::Fresh { resolved } => Ok(match session {
                 Some(session) => session.setup(resolved.broker, timer),
@@ -232,16 +214,13 @@ impl Routing {
     }
 }
 
-type BrokerSlot = OnceCell<Result<Arc<dyn InferenceBroker>, Error>>;
-
 pub(super) struct Services {
     runtime: SharedRuntime,
     options: ModelOptions,
+    raw_model: Option<String>,
     redactor: Redactor,
-    routes: Routes,
     search_rps: Option<f64>,
     credentials: OnceCell<Result<ModelOptions, Error>>,
-    models: BTreeMap<ModelId, BrokerSlot>,
     search: OnceCell<Result<WebSearchResource, Error>>,
     continuation: Continuation,
 }
@@ -250,25 +229,18 @@ impl Services {
     fn new(
         runtime: SharedRuntime,
         options: ModelOptions,
+        raw_model: Option<String>,
         redactor: Redactor,
-        routes: Routes,
         search_rps: Option<f64>,
-        models: &RunModels,
         continuation: Continuation,
     ) -> Self {
         Self {
             runtime,
             options,
+            raw_model,
             redactor,
-            routes,
             search_rps,
             credentials: OnceCell::new(),
-            models: models
-                .1
-                .models()
-                .iter()
-                .map(|m| (m.id().clone(), OnceCell::new()))
-                .collect(),
             search: OnceCell::new(),
             continuation,
         }
@@ -284,13 +256,14 @@ impl Services {
                 // A caller that supplied its own options can still use a
                 // built-in provider's environment key. Freeze those keys at
                 // the same boundary as store-backed keys, before role use.
-                if self.runtime.credentials.is_none()
-                    && matches!(self.routes, Routes::Direct { .. })
-                {
-                    options.endpoints = broker::snapshot_endpoints(
-                        &options,
-                        self.models.keys().map(ModelId::server),
-                    )?;
+                if self.runtime.credentials.is_none() {
+                    let servers = self
+                        .raw_model
+                        .iter()
+                        .chain(options.role_models.values())
+                        .chain(options.stored_role_models.values())
+                        .filter_map(|slug| broker::direct_parts(slug).map(|(id, _)| id));
+                    options.endpoints = broker::snapshot_endpoints(&options, servers)?;
                     options.add_secrets(&mut self.redactor.clone());
                 }
                 Ok(options)
@@ -300,63 +273,53 @@ impl Services {
             .map_err(Clone::clone)
     }
 
-    async fn model(&self, id: &ModelId) -> Result<Arc<dyn InferenceBroker>, Error> {
-        if self.options.offline {
-            return Err(Error::unavailable());
-        }
-        match &self.routes {
-            Routes::Offline => Err(Error::unavailable()),
-            Routes::Direct { targets, .. } => {
-                let target = targets
-                    .iter()
-                    .find(|t| t.matches(id))
-                    .ok_or_else(|| conflict("unrecorded direct model"))?;
-                broker::pinned_direct(
-                    target,
-                    self.credentials().await?,
-                    &mut self.redactor.clone(),
-                    &self.runtime,
-                )
-            }
-        }
-    }
-
     async fn web_search(&self) -> Result<WebSearchResource, Error> {
         if self.options.offline {
             return Err(Error::unavailable());
         }
-        let resource = match &self.routes {
-            Routes::Offline | Routes::Direct { brave: None, .. } => None,
-            Routes::Direct {
-                brave: Some(endpoint),
-                ..
-            } => {
-                let options = self.credentials().await?;
-                if EndpointId::brave(options)? != *endpoint {
-                    return Err(conflict("web search endpoint changed"));
-                }
-                broker::direct_search(options, self.search_rps, &mut self.redactor.clone())?
-            }
-        };
-        resource.ok_or_else(Error::unavailable)
+        broker::direct_search(
+            self.credentials().await?,
+            self.search_rps,
+            &mut self.redactor.clone(),
+        )?
+        .ok_or_else(Error::unavailable)
     }
 }
 
 impl LiveServices for Services {
+    fn local_models(&self) -> RunModels {
+        let defaults = self
+            .runtime
+            .application
+            .as_deref()
+            .filter(|app| app.live)
+            .map_or(&self.options, |app| &app.model);
+        broker::local_models(
+            defaults,
+            self.raw_model.as_deref(),
+            &self.options.role_models,
+        )
+        .unwrap_or_default()
+    }
+
     fn prepare_render(&self, packs: &[runvil_types::PackId]) -> Result<(), Error> {
         self.continuation.check(packs)
     }
 
-    fn resolve_broker<'a>(
-        &'a self,
-        id: &'a ModelId,
-    ) -> BoxFuture<'a, Result<Arc<dyn InferenceBroker>, Error>> {
+    fn resolve_broker(&self) -> BoxFuture<'_, Result<Arc<dyn InferenceBroker>, Error>> {
         Box::pin(async move {
-            let slot = self
-                .models
-                .get(id)
-                .ok_or_else(|| conflict("unrecorded model"))?;
-            slot.get_or_init(|| self.model(id)).await.clone()
+            if self.options.offline {
+                return Err(Error::unavailable());
+            }
+            // The Harness shares this lookup across all live roles and rounds.
+            let broker: Arc<dyn InferenceBroker> = broker::prepare_broker(
+                self.credentials().await?,
+                self.raw_model.as_deref(),
+                &mut self.redactor.clone(),
+                &self.runtime,
+                None,
+            )?;
+            Ok(broker)
         })
     }
 
@@ -405,10 +368,13 @@ impl Vfs for Workdir {
 
 pub(super) fn vfs(env: &ExecEnv) -> Result<VfsRef, Error> {
     let path = &env.request.workdir;
-    if let Some(parent) = &env.jstate.pinned
-        && parent.agent["policy"]["workspace"] != super::workspace::grants(&env.request.origin)
-    {
-        return Err(conflict("workspace permissions changed"));
+    if let Some(parent) = &env.jstate.pinned {
+        if parent.agent["version"] != 1 {
+            return Err(conflict("missing or unsupported Agent metadata"));
+        }
+        if parent.agent["policy"]["workspace"] != super::workspace::grants(&env.request.origin) {
+            return Err(conflict("workspace permissions changed"));
+        }
     }
     if let super::Origin::Workspace(ws) = &env.request.origin
         && let Some(vfs) = ws.vfs(path.as_deref())?
@@ -442,9 +408,10 @@ pub(super) fn vfs(env: &ExecEnv) -> Result<VfsRef, Error> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::fs;
 
-    use runvil_types::ModelCatalog;
+    use runvil_types::{ModelId, ModelRole};
     use serde_json::json;
     use tempfile::TempDir;
 
@@ -684,6 +651,12 @@ mod tests {
 
     #[tokio::test]
     async fn first_live_model_freezes_credentials_across_a_later_role_change() {
+        if !super::super::routing_tests::isolated_test(
+            "runner::live::tests::first_live_model_freezes_credentials_across_a_later_role_change",
+            &[],
+        ) {
+            return;
+        }
         let dir = TempDir::new().unwrap();
         let store = KeyStore::open_vault_only(dir.path().into());
         let save = |key| {
@@ -698,54 +671,40 @@ mod tests {
                 .unwrap();
         };
         save("first-test-key");
-        let config = runvil_client::BrokerConfig::new(
-            store
-                .resolver()
-                .with_environment(|_| None)
-                .endpoints()
-                .unwrap(),
-        )
-        .with_model("local-test/one")
-        .with_role(runvil_types::ModelRole::Fast, "local-test/two");
-        let broker = runvil_client::Broker::new(config).unwrap();
-        let targets = broker
-            .routes()
-            .map(|(selector, id, endpoint)| {
-                super::super::metadata::Target::new(selector, id, endpoint).unwrap()
-            })
-            .collect();
+        store
+            .set_role(ModelRole::Fast, Some("local-test/two"))
+            .unwrap();
         let runtime = SharedRuntime::new().with_run_credentials(false, Some(dir.path().into()));
+        let options = ModelOptions {
+            model: Some("local-test/one".into()),
+            ..Default::default()
+        };
         let services = Services::new(
             runtime.clone(),
-            ModelOptions::default(),
+            options.clone(),
+            runtime.default_model(&options),
             Redactor::default(),
-            Routes::Direct {
-                targets,
-                brave: None,
-            },
             None,
-            &(BTreeMap::new(), broker.models().await.unwrap()),
             Continuation::default(),
         );
         let first = ModelId::new("local-test", "one").unwrap();
         let second = ModelId::new("local-test", "two").unwrap();
+        assert!(services.local_models().1.models().is_empty());
         assert!(!services.credentials.initialized());
-        let resolved = services.resolve_broker(&first).await.unwrap();
+        let resolved = services.resolve_broker().await.unwrap();
         assert_eq!(
             resolved.model_selection().selected_model.as_ref(),
             Some(&first)
         );
-        assert!(!services.models[&second].initialized());
         save("second-test-key");
-        let other = services.resolve_broker(&second).await.unwrap();
+        store
+            .set_role(ModelRole::Fast, Some("local-test/three"))
+            .unwrap();
         assert_eq!(
-            other.model_selection().selected_model.as_ref(),
-            Some(&second)
+            resolved.model_selection().role_models[&ModelRole::Fast],
+            second
         );
-        assert!(Arc::ptr_eq(
-            &resolved,
-            &services.resolve_broker(&first).await.unwrap()
-        ));
+        assert_eq!(resolved.local_catalog().models().len(), 2);
         let snapshot = services.credentials().await.unwrap();
         let key = |options: &ModelOptions| {
             options
@@ -764,7 +723,87 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(key(&next), "second-test-key");
+        assert_eq!(next.stored_role_models["fast"], "local-test/three");
         assert!(runtime.default_broker.try_lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn standalone_search_freezes_keys_without_requiring_a_valid_model() {
+        if !super::super::routing_tests::isolated_test(
+            "runner::live::tests::standalone_search_freezes_keys_without_requiring_a_valid_model",
+            &[
+                ("OPENAI_API_KEY", "provider-key"),
+                ("BRAVE_API_KEY", "search-key"),
+            ],
+        ) {
+            return;
+        }
+        let runtime = SharedRuntime::new();
+        let options = ModelOptions {
+            model: Some("unknown/model".into()),
+            role_models: BTreeMap::from([("fast".into(), "openai/other".into())]),
+            ..Default::default()
+        };
+        let redactor = Redactor::default();
+        let services = Services::new(
+            runtime.clone(),
+            options.clone(),
+            runtime.default_model(&options),
+            redactor.clone(),
+            None,
+            Continuation::default(),
+        );
+        assert!(services.local_models().1.models().is_empty());
+        assert!(!services.credentials.initialized());
+        services
+            .prepare_tool(&ToolId::parse("web/search").unwrap())
+            .await
+            .unwrap();
+        let snapshot = services.credentials().await.unwrap();
+        let provider = snapshot
+            .endpoints
+            .iter()
+            .find(|ep| ep.id() == "openai")
+            .unwrap();
+        assert_eq!(provider.key().unwrap().expose_secret(), "provider-key");
+        assert_eq!(
+            redactor.redact_str("provider-key search-key"),
+            "[REDACTED] [REDACTED]"
+        );
+        assert!(services.resolve_broker().await.is_err());
+        assert!(runtime.default_broker.try_lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn offline_replay_allows_local_reads_but_blocks_external_tools_and_models() {
+        let services = Services::new(
+            SharedRuntime::new(),
+            ModelOptions {
+                offline: true,
+                brave_key: Some("unused".into()),
+                ..Default::default()
+            },
+            Some("openai/current".into()),
+            Redactor::default(),
+            None,
+            Continuation::default(),
+        );
+        let (roles, _) = services.local_models();
+        assert_eq!(roles[&ModelRole::Default].id().name(), "current");
+        services
+            .prepare_tool(&ToolId::parse("std/read").unwrap())
+            .await
+            .unwrap();
+        for name in ["mcp/call", "web/search"] {
+            let err = services
+                .prepare_tool(&ToolId::parse(name).unwrap())
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::Unavailable);
+        }
+        let err = services.resolve_broker().await.err().unwrap();
+        assert_eq!(err.code, ErrorCode::Unavailable);
+        assert!(!services.credentials.initialized());
     }
 
     #[tokio::test]
@@ -807,19 +846,14 @@ mod tests {
         let services = Services::new(
             SharedRuntime::new().with_run_credentials(false, Some(dir.path().into())),
             ModelOptions::default(),
-            redactor.clone(),
-            Routes::Direct {
-                targets: vec![],
-                brave: Some(EndpointId::new(search_root).unwrap()),
-            },
             None,
-            &(BTreeMap::new(), ModelCatalog::empty()),
+            redactor.clone(),
+            Some(3.0),
             Continuation::default(),
         );
-        let foreign = ModelId::new("local-test", "not-in-catalog").unwrap();
         let local = ToolId::parse("std/read").unwrap();
         let web = ToolId::parse("web/search").unwrap();
-        assert!(services.resolve_broker(&foreign).await.is_err());
+        assert!(services.local_models().1.models().is_empty());
         services.prepare_tool(&local).await.unwrap();
         assert!(!services.credentials.initialized());
         assert_eq!(redactor.redact_str(secret), secret);
@@ -830,7 +864,12 @@ mod tests {
         assert!(services.credentials.initialized());
         assert_eq!(redactor.redact_str(search_key), "[REDACTED]");
         let search = services.search.get().unwrap().as_ref().unwrap();
-        assert_eq!(serde_json::to_value(search).unwrap()["api_key"], search_key);
+        let resource = serde_json::to_value(search).unwrap();
+        assert_eq!(resource["api_key"], search_key);
+        assert_eq!(resource["base_url"], search_root);
+        assert_eq!(resource["max_rps"], 3.0);
+        let error = services.resolve_broker().await.err().unwrap();
+        assert_eq!(error.facts[&ErrorFact::Reason], "provider_config");
         assert_eq!(
             redactor.redact_json(&json!({"msg": secret}))["msg"],
             "[REDACTED]"

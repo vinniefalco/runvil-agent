@@ -26,8 +26,8 @@ const SERVER_INSTRUCTIONS: &str = "Runvil authors, checks, runs and debugs Markd
 1. Call `runvil_doc` with no topics for the index. Read `engine/language` for syntax and `practices` for design when listed.\n\
 2. Use `runvil_check` for offline validation. Execute with `runvil_run`. Set `journal` for replay or later inspection. Ordinary runs are unrecorded by default.\n\
 3. Set `wait_seconds` to 0 for background work (default 25). Poll `runvil_inspect` with job_id and wait_seconds. Disconnecting leaves jobs running. Use `runvil_cancel` to stop one.\n\
-4. Inspect a recording with journal and run_id. For a pause, pass pause_seq as at. Use `runvil_replay` with until_before for edits. Repeat workdir for disk access and offline for model-free runs.\n\
-5. Use `runvil_models` for active roles and provider/model names.\n\
+4. Inspect a recording with journal and run_id. For a pause, pass pause_seq as at. Use view=rounds to see who answered. Use `runvil_replay` with until_before for edits. Repeat workdir for disk access.\n\
+5. Replay, step and continue reuse saved answers. New calls may send prior conversation to the current provider. Use `runvil_models` for active roles. The daemon sets role defaults, credentials and search rate at startup. Set offline to block live inference, Brave search and outbound MCP calls.\n\
 6. Single prompts need no workspace. For a directory read runvil_doc with topics [\"workspaces\"]. Call runvil_open with directory. Pass the returned workspace to runvil_get_workspace for prompts and settings. Use workspace and a listed prompt in runvil_check and runvil_run. Release with runvil_close.";
 
 /// Metadata stored per active `Mcp-Session-Id`.

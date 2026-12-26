@@ -1030,13 +1030,7 @@ async fn prepare_journal_state(
     let launch = Launch {
         prompt: discovery.prompt_display.clone(),
         args: resolved_args.clone(),
-        model: replay_preflight
-            .as_ref()
-            .filter(|pre| pre.spec.fork_point != runvil_journal::ForkPoint::Record(0))
-            .map_or_else(
-                || raw_model.map(str::to_owned),
-                |pre| pre.model_from_parent.clone(),
-            ),
+        model: raw_model.map(str::to_owned),
     };
     let opened = journal::start_or_fork_session(
         &jpath,
@@ -1230,9 +1224,8 @@ async fn build_run_setup(
         routing.resources()
     }
     .map_err(|error| plugin_failure(vec![error], Some(&env.assets.discovery)))?;
-    let routes = routing.routes();
     if let Some(session) = &env.jstate.session {
-        let metadata = metadata::snapshot(env, routes);
+        let metadata = metadata::snapshot(env);
         session
             .set_metadata(metadata)
             .map_err(|source| HostError::Journal {
@@ -1244,7 +1237,7 @@ async fn build_run_setup(
         env,
         parsed.frontmatter().name(),
         included_prompts,
-        routes.trace_origin(),
+        routing.trace_origin(),
     )
     .map_err(|error| HostError::Runtime {
         error: Box::new(error),
@@ -2214,7 +2207,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn archived_roles_survive_missing_credentials_and_reject_conflicting_overrides() {
+    async fn offline_playback_accepts_new_models_and_roles_without_recording_routes() {
         let temp = TempDir::new().unwrap();
         let prompt = temp.path().join("local.md");
         fs::write(
@@ -2263,8 +2256,7 @@ mod tests {
         ] {
             assert!(!text.contains("private-test-key") && !text.contains("private-path"));
         }
-        assert_eq!(parent["routes"]["kind"], "direct");
-        assert_eq!(parent["routes"]["targets"][0]["server"], "gemini");
+        assert!(parent.get("routes").is_none());
         req.trace = None;
         req.prompt = None;
         req.model = ModelOptions {
@@ -2283,19 +2275,18 @@ mod tests {
         else {
             panic!("expected replay");
         };
-        assert_eq!(metadata(child).await["routes"], parent["routes"]);
-        req.model.model = Some("gemini/selected".into());
-        execute(req.clone()).await.unwrap();
-        req.model.model = Some("gemini/fast".into());
-        assert!(execute(req.clone()).await.is_err());
+        assert_eq!(metadata(child).await, parent);
         req.model.model = None;
         req.model
             .role_models
             .insert("default".into(), "google/other".into());
-        assert!(execute(req.clone()).await.is_err());
+        execute(req.clone()).await.unwrap();
         req.model.role_models.clear();
         req.model.model = Some("openai/selected".into());
-        assert!(execute(req).await.is_err());
+        execute(req).await.unwrap();
+        let journal = Journal::open_existing(&path).await.unwrap().unwrap();
+        let child = journal.run_info(child).await.unwrap();
+        assert_eq!(child.launch.model.as_deref(), Some("gemini/test"));
     }
 
     #[test]
@@ -2357,7 +2348,7 @@ mod tests {
     }
 
     #[test]
-    fn pinned_direct_requires_the_same_endpoint_and_accepts_rotated_keys() {
+    fn current_endpoints_keep_private_paths_and_rotated_keys_out_of_diagnostics() {
         let options = |base: &str, key: &str| ModelOptions {
             endpoints: runvil_keys::KeyStore::in_memory()
                 .resolver()
@@ -2372,20 +2363,30 @@ mod tests {
                 .endpoints,
             ..Default::default()
         };
-        let original = options("https://test.invalid/private-marker", "old-key");
-        let (endpoint, id) = broker::resolve_endpoint(&original, "google/model").unwrap();
-        let target = metadata::Target::new("google/model", &id, &endpoint).unwrap();
-        let text = serde_json::to_string(&target).unwrap();
-        assert!(!text.contains("old-key") && !text.contains("private-marker"));
         let runtime = SharedRuntime::new();
         let mut redactor = Redactor::default();
         let observer = redactor.clone();
-        let changed = options("https://test.invalid/different", "changed-key");
-        assert!(broker::pinned_direct(&target, &changed, &mut redactor, &runtime).is_err());
+        for (base, key) in [
+            ("https://test.invalid/private-marker", "old-key"),
+            ("https://test.invalid/different", "rotated-key"),
+        ] {
+            let resolved = broker::resolve_broker(
+                &options(base, key),
+                Some("google/model"),
+                None,
+                &mut redactor,
+                &runtime,
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                resolved.model_origin.as_deref(),
+                Some("https://test.invalid")
+            );
+            assert_eq!(observer.redact_str(key), "[REDACTED]");
+        }
         assert!(runtime.default_broker.try_lock().unwrap().is_none());
-        let rotated = options("https://test.invalid/private-marker", "rotated-key");
-        assert!(broker::pinned_direct(&target, &rotated, &mut redactor, &runtime).is_ok());
-        assert_eq!(observer.redact_str("rotated-key"), "[REDACTED]");
     }
 
     #[test]
