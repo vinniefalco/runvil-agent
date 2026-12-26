@@ -12,8 +12,8 @@ use harness_client::{DEFAULT_BRAVE_BASE_URL, RateLimit, WebSearchResource};
 use runvil_client::{Broker, BrokerConfig, BrokerPool, Endpoint};
 use runvil_journal::JournalError;
 use runvil_types::{
-    Error, ErrorCode, ErrorFact, InferenceBroker, ModelId, ModelRole, OfflineBroker,
-    SecretString, with_fact,
+    Error, ErrorCode, ErrorFact, InferenceBroker, ModelId, ModelRole, OfflineBroker, SecretString,
+    with_fact,
 };
 
 use super::live::CredentialPolicy;
