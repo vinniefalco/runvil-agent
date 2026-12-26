@@ -1044,6 +1044,8 @@ export function createMcpController(ctx) {
     area.addEventListener('input', () => {
       pasteText = area.value;
       pasteError = '';
+      const errNode = card.querySelector('#mcpPasteError');
+      if (errNode) errNode.remove();
       clearBtn.hidden = !pasteText && pasteItems.length === 0 && !pasteError && !pasteNotice;
     });
 
@@ -1091,6 +1093,8 @@ export function createMcpController(ctx) {
         const match = entry.name ? existingMap.get(entry.name) : null;
         if (match) {
           drafts.set(match.name, mergeDraftIntoExisting(match, entry.draft));
+          probes.delete(match.name);
+          probeSeq.set(match.name, (probeSeq.get(match.name) ?? 0) + 1);
           expandedName = match.name;
           pasteNotice = `Loaded pasted settings into "${match.name}". Review, test, and click Save.${repairedNote}`;
           ctx.render();
@@ -1101,7 +1105,7 @@ export function createMcpController(ctx) {
         openDraftModal(
           entry.draft,
           entry.name ? `Review & Add "${entry.name}"` : 'Add MCP Server',
-          parseBtn,
+          document.getElementById('mcpPasteParseBtn'),
         );
         return;
       }
