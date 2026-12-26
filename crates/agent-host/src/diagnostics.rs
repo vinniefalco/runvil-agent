@@ -445,6 +445,7 @@ fn fact_name(fact: ErrorFact) -> &'static str {
         ErrorFact::ValidUpTo => "valid_up_to",
         ErrorFact::Reason => "reason",
         ErrorFact::FinishReason => "finish_reason",
+        ErrorFact::HttpStatus => "http_status",
         ErrorFact::Section => "section",
         ErrorFact::Chain => "chain",
         ErrorFact::Run => "run",
@@ -526,4 +527,22 @@ fn caret_range(source_line: &str, span: &SourceSpan) -> (usize, usize) {
         .count()
         .max(1);
     (offset, token_len)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn http_status_fact_serializes_as_number_in_json_diagnostics() {
+        let mut error = Error::new(ErrorCode::Unavailable, "rejected", "rejected");
+        error
+            .facts
+            .insert(ErrorFact::Reason, Value::from("provider_rejected_key"));
+        error.facts.insert(ErrorFact::HttpStatus, Value::from(403));
+        let diagnostic = from_runvil_error(&error, Stage::Runtime, false, "prompt.md", &[], &[]);
+        let payload = diagnostic.to_json_value(&Redactor::default());
+        assert_eq!(payload["facts"]["http_status"], Value::from(403));
+        assert!(payload["facts"]["http_status"].is_u64());
+    }
 }
