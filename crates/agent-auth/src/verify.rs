@@ -339,9 +339,9 @@ async fn probe_special_http(
 /// Performs a lightweight reachability and authentication probe against a
 /// resolved remote HTTP MCP endpoint without running `tools/list`.
 ///
-/// Prefers MCP `2026-07-28` `server/discover`, retries once when the server
-/// advertises a mutually supported modern revision, and falls back to legacy
-/// `initialize` only on an HTTP 400 response lacking a recognized modern error.
+/// Prefers MCP `2026-07-28` `server/discover`, reports recognized modern
+/// errors directly, and falls back to legacy `initialize` only on an HTTP 400
+/// response lacking a recognized modern error.
 pub(crate) async fn ping_mcp_http(target: ResolvedMcpHttp) -> VerifyOutcome {
     let result = tokio::time::timeout(MCP_PING_DEADLINE, ping_mcp_inner(&target)).await;
     match result {
@@ -366,58 +366,52 @@ async fn ping_mcp_inner(target: &ResolvedMcpHttp) -> VerifyOutcome {
         Err(message) => return VerifyOutcome::Unreachable { message },
     };
 
-    let mut version = MCP_MODERN_VERSION.to_owned();
-    let mut retried_version = false;
-    loop {
-        let resp = match send_discover(&client, &target.url, &headers, &version).await {
-            Ok(resp) => resp,
-            Err(err) => {
-                return VerifyOutcome::Unreachable {
-                    message: format!("could not reach MCP endpoint: {}", scrub_err(err, target)),
-                };
-            }
-        };
-        let status = resp.status().as_u16();
-        if (200..300).contains(&status) {
-            return classify_ping_2xx(resp, status, "server/discover", target).await;
-        }
-        if matches!(status, 401 | 403) {
-            return VerifyOutcome::InvalidCredentials {
-                http_status: status,
-                message: format!("MCP endpoint rejected credentials (HTTP {status})"),
-            };
-        }
-        if status == 429 {
-            return VerifyOutcome::ValidRateLimited {
-                message: String::from(
-                    "Endpoint answered (HTTP 429 rate-limited). Tools not checked.",
-                ),
-            };
-        }
-        if status != 400 {
+    let resp = match send_discover(&client, &target.url, &headers, MCP_MODERN_VERSION).await {
+        Ok(resp) => resp,
+        Err(err) => {
             return VerifyOutcome::Unreachable {
-                message: format!("MCP endpoint returned HTTP {status}"),
+                message: format!("could not reach MCP endpoint: {}", scrub_err(err, target)),
             };
         }
-        let body = read_bounded_body(resp).await.unwrap_or_default();
-        if let Some(modern_err) = parse_modern_error(&body) {
-            if modern_err.code == -32022
-                && !retried_version
-                && let Some(next) = pick_supported_version(&modern_err.supported, &version)
-            {
-                version = next;
-                retried_version = true;
-                continue;
-            }
-            return VerifyOutcome::Unreachable {
-                message: format!(
-                    "MCP server rejected probe (JSON-RPC error {})",
-                    modern_err.code
-                ),
-            };
-        }
-        return ping_legacy_initialize(&client, target, &headers).await;
+    };
+    let status = resp.status().as_u16();
+    if (200..300).contains(&status) {
+        return classify_ping_2xx(resp, status, "server/discover", target).await;
     }
+    if matches!(status, 401 | 403) {
+        return VerifyOutcome::InvalidCredentials {
+            http_status: status,
+            message: format!("MCP endpoint rejected credentials (HTTP {status})"),
+        };
+    }
+    if status == 429 {
+        return VerifyOutcome::ValidRateLimited {
+            message: String::from("Endpoint answered (HTTP 429 rate-limited). Tools not checked."),
+        };
+    }
+    if status != 400 {
+        return VerifyOutcome::Unreachable {
+            message: format!("MCP endpoint returned HTTP {status}"),
+        };
+    }
+    let body = read_bounded_body(resp).await.unwrap_or_default();
+    if let Some(modern_err) = parse_modern_error(&body) {
+        let detail = if modern_err.code == -32022 && !modern_err.supported.is_empty() {
+            let joined = modern_err.supported.join(", ");
+            let scrubbed = scrub_text(&joined, target);
+            let bounded: String = scrubbed.chars().take(120).collect();
+            format!("; server supports: {bounded}")
+        } else {
+            String::new()
+        };
+        return VerifyOutcome::Unreachable {
+            message: format!(
+                "MCP server rejected probe (JSON-RPC error {}{detail})",
+                modern_err.code
+            ),
+        };
+    }
+    ping_legacy_initialize(&client, target, &headers).await
 }
 
 async fn ping_legacy_initialize(
@@ -600,13 +594,6 @@ fn parse_json_or_sse(body: &[u8]) -> Option<Value> {
         }
     }
     None
-}
-
-fn pick_supported_version(supported: &[String], current: &str) -> Option<String> {
-    supported
-        .iter()
-        .find(|v| v.as_str() != current && v.as_str() == MCP_MODERN_VERSION)
-        .cloned()
 }
 
 fn build_mcp_headers(target: &ResolvedMcpHttp) -> Result<HeaderMap, String> {
@@ -834,6 +821,22 @@ mod tests {
         assert!(
             matches!(out, VerifyOutcome::Unreachable { ref message } if message.contains("-32020"))
         );
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        task.await.unwrap();
+
+        let (url, seen, task) = serve_ping_seq(vec![(
+            "400 Bad Request",
+            "application/json",
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32022,"message":"Unsupported version","data":{"supported":["2026-09-01"]}}}"#,
+            None,
+        )])
+        .await;
+        let out = super::ping_mcp_http(ping_target(url)).await;
+        assert!(matches!(
+            out,
+            VerifyOutcome::Unreachable { ref message }
+                if message.contains("-32022") && message.contains("2026-09-01")
+        ));
         assert_eq!(seen.lock().unwrap().len(), 1);
         task.await.unwrap();
 

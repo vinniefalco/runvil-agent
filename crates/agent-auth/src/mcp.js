@@ -555,6 +555,9 @@ export function createMcpController(ctx) {
     modalDraft = null;
     modalProbe = null;
     modalProbeSeq += 1;
+    modalBusy = false;
+    modalTestBtn.textContent = 'Test';
+    modalSaveBtn.textContent = 'Save Server';
     modalProbeMsg.hidden = true;
     if (restoreFocus) {
       if (mainEl) mainEl.scrollTop = modalReturnScroll;
@@ -636,9 +639,9 @@ export function createMcpController(ctx) {
         return modalProbeSeq;
       },
       (seq, outcome, error) => {
+        if (!modalDraft || seq !== modalProbeSeq) return;
         modalBusy = false;
         modalTestBtn.textContent = 'Test';
-        if (!modalDraft || seq !== modalProbeSeq) return;
         modalProbe = outcome ?? { status: 'unreachable', message: error };
         const ok = modalProbe.status === 'valid' || modalProbe.status === 'valid_rate_limited';
         modalProbeMsg.className = `probe-msg ${ok ? 'probe-msg--warn' : 'probe-msg--err'}`;

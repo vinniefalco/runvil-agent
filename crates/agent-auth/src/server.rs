@@ -499,8 +499,8 @@ async fn handle_status(state: &ServerState) -> HttpResponse {
     let result = tokio::task::spawn_blocking(move || {
         let providers = store.list_status()?;
         let roles = store.roles()?;
-        let config_usage = store.config_usage().ok();
-        let mcp_servers = store.mcp_servers().unwrap_or_default();
+        let config_usage = Some(store.config_usage()?);
+        let mcp_servers = store.mcp_servers()?;
         Ok::<_, Error>((providers, roles, config_usage, mcp_servers))
     })
     .await;
