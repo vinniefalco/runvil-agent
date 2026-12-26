@@ -83,7 +83,7 @@ impl SharedRuntime {
         if options.offline {
             return Ok(options);
         }
-        if let Some(app) = &self.application {
+        if let Some(app) = self.application.as_deref().filter(|app| app.live) {
             let mut snapshot = app.model.clone();
             snapshot.role_models = options.role_models;
             snapshot.model = options.model;
@@ -877,5 +877,80 @@ mod tests {
         trace.emit_prompt_parsed("test.md", secret, 0).unwrap();
         let text = fs::read_to_string(path).unwrap();
         assert!(text.contains("[REDACTED]") && !text.contains(secret));
+    }
+
+    #[tokio::test]
+    async fn offline_startup_uses_run_credentials_for_live_replay() {
+        if !super::super::routing_tests::isolated_test(
+            "runner::live::tests::offline_startup_uses_run_credentials_for_live_replay",
+            &[],
+        ) {
+            return;
+        }
+        let dir = TempDir::new().unwrap();
+        let store = KeyStore::open_vault_only(dir.path().into());
+        let model_key = "offline-replay-model-canary";
+        let search_key = "offline-replay-brave-canary";
+        let search_root = "http://localhost:9986/private-search";
+        store.set("brave", search_key).unwrap();
+        store.set_base_url("brave", Some(search_root)).unwrap();
+        store
+            .upsert_custom_endpoint(
+                "local-test",
+                "Test",
+                "http://localhost:9988/v1",
+                runvil_client::Dialect::OpenAi,
+                Some(model_key),
+            )
+            .unwrap();
+        store
+            .set_role(ModelRole::Fast, Some("local-test/fast"))
+            .unwrap();
+        let runtime = SharedRuntime::new()
+            .with_run_credentials(false, Some(dir.path().into()))
+            .start(
+                crate::PluginOptions {
+                    no_default: true,
+                    ..Default::default()
+                },
+                ModelOptions::default(),
+                super::super::Startup::Offline,
+            )
+            .await
+            .unwrap();
+        assert!(
+            runtime
+                .application
+                .as_ref()
+                .unwrap()
+                .model
+                .endpoints
+                .is_empty()
+        );
+        let redactor = Redactor::default();
+        let services = Services::new(
+            runtime,
+            ModelOptions::default(),
+            None,
+            redactor.clone(),
+            Some(2.0),
+            Continuation::default(),
+        );
+        let resolved = services.resolve_broker().await.unwrap();
+        assert_eq!(
+            resolved.model_selection().role_models[&ModelRole::Fast],
+            ModelId::new("local-test", "fast").unwrap()
+        );
+        services
+            .prepare_tool(&ToolId::parse("web/search").unwrap())
+            .await
+            .unwrap();
+        let search =
+            serde_json::to_value(services.search.get().unwrap().as_ref().unwrap()).unwrap();
+        assert_eq!(search["api_key"], search_key);
+        assert_eq!(search["base_url"], search_root);
+        assert_eq!(search["max_rps"], 2.0);
+        assert_eq!(redactor.redact_str(model_key), "[REDACTED]");
+        assert_eq!(redactor.redact_str(search_key), "[REDACTED]");
     }
 }
