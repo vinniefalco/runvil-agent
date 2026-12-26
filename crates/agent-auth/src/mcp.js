@@ -594,6 +594,10 @@ export function createMcpController(ctx) {
         modalProbe = null;
         modalProbeSeq += 1;
         modalProbeMsg.hidden = true;
+        if (modalBusy && modalTestBtn.textContent === 'Testing...') {
+          modalBusy = false;
+          modalTestBtn.textContent = 'Test';
+        }
       },
     });
     modalBody.append(editor.element);
