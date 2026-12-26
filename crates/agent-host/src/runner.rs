@@ -1230,9 +1230,9 @@ async fn build_run_setup(
         routing.resources()
     }
     .map_err(|error| plugin_failure(vec![error], Some(&env.assets.discovery)))?;
-    let (routes, search_rps) = routing.metadata();
+    let routes = routing.routes();
     if let Some(session) = &env.jstate.session {
-        let metadata = metadata::snapshot(env, routes, search_rps);
+        let metadata = metadata::snapshot(env, routes);
         session
             .set_metadata(metadata)
             .map_err(|source| HostError::Journal {

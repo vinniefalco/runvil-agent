@@ -6,7 +6,6 @@ use std::fmt::Write as _;
 use harness_client::{DEFAULT_BRAVE_BASE_URL, Dialect};
 use runvil::harness::RunModels;
 use runvil_client::{BaseUrl, Endpoint};
-use runvil_journal::StopCondition;
 use runvil_types::{Error, ModelId};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -14,7 +13,7 @@ use sha2::{Digest as _, Sha256};
 use url::Url;
 
 use super::broker::{self, ModelOptions};
-use super::{ExecEnv, InputSource, TraceTarget};
+use super::{ExecEnv, PluginOptions};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct EndpointId {
@@ -199,87 +198,64 @@ impl Routes {
     }
 }
 
-fn breakpoint(stop: &StopCondition) -> Value {
-    match stop {
-        StopCondition::BeforeSection { section, task_id } => {
-            json!({"before": section, "task": task_id})
-        }
-        StopCondition::AfterSection { section, task_id } => {
-            json!({"after": section, "task": task_id})
-        }
-        StopCondition::NextSection { task_id } => json!({"next_section": true, "task": task_id}),
-        StopCondition::NextEffect { task_id } => json!({"next_effect": true, "task": task_id}),
-        StopCondition::AfterRecords(n) => json!({"after_records": n}),
-        _ => json!({"other": true}),
-    }
-}
-
-pub(super) fn snapshot(env: &ExecEnv, routes: &Routes, search_rps: Option<f64>) -> Value {
+// If I resume this run tomorrow on another computer, with different credentials,
+// faster hardware, a different service subscription and different debugging
+// preferences, why would I need this value? Name what would break without it.
+pub(super) fn snapshot(env: &ExecEnv, routes: &Routes) -> Value {
     let req = &env.request;
-    let pinned = env.jstate.pinned.is_some();
-    let activated = matches!(routes, Routes::Direct { brave: Some(_), .. });
-    let input = match &req.input {
-        Some(InputSource::Inline(_)) => "inline",
-        Some(InputSource::File(_)) => "file",
-        Some(InputSource::Stdin) => "stdin",
-        None if req.journal.replay.is_some() => "parent",
-        None => "default",
-    };
-    let trace = req.trace.as_ref().map(|target| match target {
-        TraceTarget::File(_) => "file",
-        TraceTarget::Stderr => "stderr",
-    });
-    let plugins = &req.plugins;
     let workdir = req.workdir.is_some()
         || env
             .jstate
             .pinned
             .as_ref()
             .is_some_and(|parent| parent.agent["policy"]["vfs"] == "workdir");
-    // Redact caller-controlled strings, not schema keys or typed route IDs.
-    // A short local credential must not rewrite a child's pinned identities.
-    let provenance = env.redactor.redact_json(&json!({
-        "model": req.model.model,
-        "roles": req.model.role_models,
-        "stored_roles": req.model.stored_role_models,
-    }));
+    manifest(
+        routes,
+        &req.plugins,
+        &super::workspace::grants(&req.origin),
+        workdir,
+    )
+}
+
+fn manifest(routes: &Routes, plugins: &PluginOptions, workspace: &Value, workdir: bool) -> Value {
     json!({
         "version": 1,
         "agent_version": env!("CARGO_PKG_VERSION"),
-        "agent_built_at": crate::BUILT_AT,
         "routes": routes,
-        "activation": {
-            "catalog": if pinned { "recorded" } else { "fresh" },
-            "credentials": env.hooks.runtime.credential_mode(),
-            "offline": req.model.offline,
-            "resources": if activated { vec![harness_client::WEB_SEARCH_RESOURCE] } else { vec![] },
-            "search_rps": search_rps,
-        },
-        "provenance": {
-            "prompt": if req.prompt.is_some() { "file" } else { "archive" },
-            "input": input,
-            "model": provenance["model"],
-            "roles": provenance["roles"],
-            "stored_roles": provenance["stored_roles"],
-            "include_dirs": req.include_dirs.len(),
-        },
         "policy": {
-            "timeout_seconds": req.timeout,
-            "workspace":super::workspace::grants(&req.origin),
+            "workspace": workspace,
             "vfs": if workdir { "workdir" } else { "memory" },
-            "trace": trace,
-            "output": if req.output.is_some() { "file" } else { "return" },
-            "dump_store": req.journal.dump_store.is_some(),
-            "breakpoint": req.journal.stop.as_ref().map(|stop| env.redactor.redact_json(&breakpoint(stop))),
         },
         "plugins": {
-            "approvals": env.redactor.redact_json(&env.assets.plugins.approvals),
-            "warnings": env.redactor.redact_json(&json!(env.assets.warnings)),
             "policy": {
-                "no_user": plugins.no_user, "no_system": plugins.no_system,
-                "no_default": plugins.no_default, "allowlist": plugins.files.len(),
-                "directories": plugins.dirs.len(),
+                "no_user": plugins.no_user,
+                "no_system": plugins.no_system,
+                "no_default": plugins.no_default || !plugins.files.is_empty(),
             },
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manifest_keeps_effective_restrictions_not_local_paths() {
+        let mut plugins = PluginOptions::default();
+        plugins.files.push("local-library".into());
+        plugins.dirs.push("local-directory".into());
+        plugins.no_user = true;
+        let grants = json!({"plugins": [], "mcp": null});
+        assert_eq!(
+            manifest(&Routes::Offline, &plugins, &grants, true),
+            json!({
+                "version": 1,
+                "agent_version": env!("CARGO_PKG_VERSION"),
+                "routes": {"kind": "offline"},
+                "policy": {"workspace": grants, "vfs": "workdir"},
+                "plugins": {"policy": {"no_user": true, "no_system": false, "no_default": true}},
+            })
+        );
+    }
 }

@@ -56,12 +56,34 @@ impl ReplayPreflight {
         if self.spec.fork_point == ForkPoint::Record(0) {
             return;
         }
-        let policy = &self.agent["plugins"]["policy"];
-        plugins.no_user |= policy["no_user"] == true;
-        plugins.no_system |= policy["no_system"] == true;
-        plugins.no_default |= policy["no_default"] == true
-            || policy["allowlist"].as_u64().is_some_and(|count| count != 0);
+        restrict_discovery(&self.agent, plugins);
     }
+}
+
+fn restrict_discovery(agent: &Value, plugins: &mut PluginOptions) {
+    let policy = &agent["plugins"]["policy"];
+    plugins.no_user |= policy["no_user"] == true;
+    plugins.no_system |= policy["no_system"] == true;
+    // Older recordings stored the explicit file count separately.
+    plugins.no_default |= policy["no_default"] == true
+        || policy["allowlist"].as_u64().is_some_and(|count| count != 0);
+}
+
+#[test]
+fn legacy_allowlist_narrows_discovery_without_importing_settings() {
+    let mut plugins = PluginOptions {
+        no_system: true,
+        ..PluginOptions::default()
+    };
+    restrict_discovery(
+        &serde_json::json!({
+            "plugins": {"policy": {"no_user": true, "allowlist": 1, "directories": 4}},
+            "activation": {"search_rps": "bad"}
+        }),
+        &mut plugins,
+    );
+    assert!(plugins.no_default && plugins.no_user && plugins.no_system);
+    assert!(plugins.dirs.is_empty() && plugins.files.is_empty());
 }
 
 pub(super) struct OpenedSession {

@@ -25,7 +25,7 @@ Supply a direct `endpoint/model` or a role binding for live execution. Missing s
 
 CLI and MCP jobs use the same version 1 `runvil/web-search` resource. Agent resolves credentials once per application startup. Restart the daemon to pick up key changes. All trusted Plugins receive the startup document. All trusted Plugins receiving the resource can read its key. Keep credentials and private API paths out of diagnostics, traces and journal metadata.
 
-The loaded Web Plugin owns the Core search client. Clones share one limiter per Brave key across Hosts and prompts, including retries and cooldowns. MCP forwards the configured rate to each run.
+The loaded Web Plugin owns the Core search client. Clones share one limiter per Brave key across Hosts and prompts, including retries and cooldowns. Resolve the current rate before installing the Plugin. A running server uses that startup rate across jobs.
 
 ## Verification
 

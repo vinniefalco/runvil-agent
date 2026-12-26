@@ -202,9 +202,9 @@ fn direct_search_captures_the_environment_before_stored_brave_settings() {
 }
 
 #[tokio::test]
-async fn pinned_replay_validates_search_rps_without_credentials() {
+async fn replay_validates_search_rps_without_credentials() {
     if !isolated(
-        "pinned_replay_validates_search_rps_without_credentials",
+        "replay_validates_search_rps_without_credentials",
         &[("RUNVIL_SEARCH_RPS", "invalid")],
     ) {
         return;
@@ -247,19 +247,56 @@ async fn pinned_replay_validates_search_rps_without_credentials() {
             "cli_search_rps"
         );
     }
-    for (rate, expected) in [(None, 2.0), (Some(0.5), 0.5)] {
-        request.model.search_rps = rate;
-        let RunOutcome::Completed {
-            run_id: Some(id), ..
-        } = runtime.execute(request.clone()).await.unwrap()
-        else {
-            panic!("expected replay");
+    request.model.search_rps = None;
+    let failure = runtime.execute(request.clone()).await.unwrap_err();
+    assert_eq!(
+        failure.error().unwrap().facts[&ErrorFact::Reason],
+        "env_search_rps"
+    );
+    request.model.search_rps = Some(0.5);
+    let RunOutcome::Completed {
+        run_id: Some(id), ..
+    } = runtime.execute(request).await.unwrap()
+    else {
+        panic!("expected replay");
+    };
+    let journal = Journal::open_existing(&path).await.unwrap().unwrap();
+    let manifest = journal.manifest(id).await.unwrap().unwrap();
+    assert!(manifest["agent"].get("activation").is_none());
+    assert_eq!(manifest["agent"]["plugins"]["policy"]["no_default"], true);
+}
+
+#[tokio::test]
+async fn search_resource_uses_application_rate_across_jobs() {
+    if !isolated(
+        "search_resource_uses_application_rate_across_jobs",
+        &[("RUNVIL_SEARCH_RPS", "2")],
+    ) {
+        return;
+    }
+    for (flag, expected) in [(None, 2.0), (Some(5.0), 5.0)] {
+        let options = ModelOptions {
+            brave_key: Some("test-search".into()),
+            search_rps: flag,
+            ..Default::default()
         };
-        let journal = Journal::open_existing(&path).await.unwrap().unwrap();
-        let manifest = journal.manifest(id).await.unwrap().unwrap();
-        let activation = &manifest["agent"]["activation"];
-        assert_eq!(activation["catalog"], "recorded");
-        assert_eq!(activation["search_rps"], expected);
+        let runtime = SharedRuntime::new()
+            .start(
+                PluginOptions {
+                    no_default: true,
+                    ..Default::default()
+                },
+                options,
+                Startup::Continuation,
+            )
+            .await
+            .unwrap();
+        let model = &runtime.application.as_ref().unwrap().model;
+        let resource = broker::direct_search(model, model.search_rps, &mut Redactor::default())
+            .unwrap()
+            .unwrap();
+        assert_eq!(serde_json::to_value(resource).unwrap()["max_rps"], expected);
+        assert_eq!(runtime.search_rate(Some(8.0)).unwrap(), Some(expected));
     }
 }
 

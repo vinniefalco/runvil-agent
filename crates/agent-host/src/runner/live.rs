@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use harness_client::{RateLimit, TokioTimer, WebSearchResource};
+use harness_client::{TokioTimer, WebSearchResource};
 use runvil::RunSetup;
 use runvil::harness::{HostResources, LiveServices, RunModels, RunRecorder};
 use runvil::vfs::{AcquireContext, ExecId, RealBackend, Vfs, VfsAccess, VfsError, VfsRef};
@@ -35,15 +35,6 @@ impl SharedRuntime {
     pub fn with_run_credentials(mut self, no_keyring: bool, vault: Option<PathBuf>) -> Self {
         self.credentials = Some(CredentialPolicy { no_keyring, vault });
         self
-    }
-
-    pub(super) fn credential_mode(&self) -> &'static str {
-        match &self.credentials {
-            None => "provided",
-            Some(policy) if policy.no_keyring => "environment",
-            Some(policy) if policy.vault.is_some() => "vault",
-            Some(_) => "default",
-        }
     }
 
     async fn fresh(
@@ -102,7 +93,6 @@ impl SharedRuntime {
             if snapshot.model.is_some() || app.model.model.is_some() {
                 snapshot.stored_role_models.remove("default");
             }
-            snapshot.search_rps = options.search_rps.or(snapshot.search_rps);
             snapshot.add_secrets(&mut redactor);
             return Ok(snapshot);
         }
@@ -148,7 +138,6 @@ impl SharedRuntime {
 pub(super) enum Routing {
     Fresh {
         resolved: Box<BrokerResolution>,
-        search_rps: Option<f64>,
     },
     Deferred {
         services: Arc<Services>,
@@ -156,27 +145,13 @@ pub(super) enum Routing {
     },
 }
 
-fn replay_search_rps(cli: Option<f64>, saved: &serde_json::Value) -> Result<Option<f64>, Error> {
-    // Replay inherits the recorded limit, never the current environment.
-    if cli.is_some() || saved.is_null() {
-        return broker::resolve_search_rps_with(cli, |_| None);
-    }
-    let invalid = || conflict("invalid recorded search rate");
-    let rate = saved.as_f64().ok_or_else(invalid)?;
-    RateLimit::per_second(rate).map_err(|_| invalid())?;
-    Ok(Some(rate))
-}
-
 impl Routing {
     pub(super) async fn new(env: &mut ExecEnv) -> Result<Self, Error> {
         let runtime = &env.hooks.runtime;
+        let search_rps = runtime.search_rate(env.request.model.search_rps)?;
         if let Some(pinned) = &env.jstate.pinned {
             let options = &env.request.model;
             let (routes, selected_model) = Routes::restore(&pinned.agent, &pinned.models, options)?;
-            let search_rps = replay_search_rps(
-                options.search_rps,
-                &pinned.agent["activation"]["search_rps"],
-            )?;
             let continuation = Continuation::for_run(env, &pinned.roster).await?;
             let services = Arc::new(Services::new(
                 runtime.clone(),
@@ -192,7 +167,6 @@ impl Routing {
                 selected_model,
             });
         }
-        let search_rps = broker::resolve_search_rps(env.request.model.search_rps)?;
         let resolved = runtime
             .fresh(
                 &mut env.request.model,
@@ -205,24 +179,20 @@ impl Routing {
             .await?;
         Ok(Self::Fresh {
             resolved: Box::new(resolved),
-            search_rps,
         })
     }
 
-    pub(super) fn metadata(&self) -> (&Routes, Option<f64>) {
+    pub(super) fn routes(&self) -> &Routes {
         match self {
-            Self::Fresh {
-                resolved,
-                search_rps,
-            } => (&resolved.routes, *search_rps),
-            Self::Deferred { services, .. } => (&services.routes, services.search_rps),
+            Self::Fresh { resolved } => &resolved.routes,
+            Self::Deferred { services, .. } => &services.routes,
         }
     }
 
     pub(super) fn resources(&self) -> Result<HostResources, Error> {
         let mut resources = HostResources::new();
         match self {
-            Self::Fresh { resolved, .. } => {
+            Self::Fresh { resolved } => {
                 let current = resolved.web_search.clone();
                 harness_client::provide_web_search(&mut resources, move || current.clone())
             }
@@ -254,7 +224,7 @@ impl Routing {
                 setup.selected_model = selected_model;
                 Ok(setup)
             }
-            Self::Fresh { resolved, .. } => Ok(match session {
+            Self::Fresh { resolved } => Ok(match session {
                 Some(session) => session.setup(resolved.broker, timer),
                 None => RunSetup::new(recorder(), resolved.broker, timer).args(args_json),
             }),
@@ -710,18 +680,6 @@ mod tests {
         .await
         .unwrap();
         assert!(Arc::ptr_eq(&initial, &again));
-    }
-
-    #[test]
-    fn pinned_search_rate_rejects_invalid_history_unless_overridden() {
-        use serde_json::json;
-
-        assert_eq!(replay_search_rps(None, &json!(null)).unwrap(), None);
-        for saved in [json!(0), json!(-1), json!(1e-300), json!("bad")] {
-            let error = replay_search_rps(None, &saved).unwrap_err();
-            assert_eq!(error.facts[&ErrorFact::Reason], "replay_route");
-            assert_eq!(replay_search_rps(Some(1.0), &saved).unwrap(), Some(1.0));
-        }
     }
 
     #[tokio::test]

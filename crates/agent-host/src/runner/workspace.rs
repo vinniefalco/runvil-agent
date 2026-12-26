@@ -243,6 +243,15 @@ fn install(
 }
 
 impl SharedRuntime {
+    pub(super) fn search_rate(&self, requested: Option<f64>) -> Result<Option<f64>, Error> {
+        if let Some(app) = self.application.as_ref().filter(|app| app.live) {
+            // A running Web Plugin shares its limiter across all requests.
+            broker::resolve_search_rps_with(requested, |_| None)?;
+            return Ok(app.model.search_rps);
+        }
+        broker::resolve_search_rps(requested)
+    }
+
     pub(super) fn default_model(&self, request: &ModelOptions) -> Option<String> {
         request.model.clone().or_else(|| {
             if request.role_models.contains_key("default") {
@@ -274,6 +283,7 @@ impl SharedRuntime {
         let model = if startup == Startup::Offline {
             ModelOptions::default()
         } else {
+            model.search_rps = broker::resolve_search_rps(model.search_rps)?;
             self.resolve_options(model, Redactor::default()).await?
         };
         let app = tokio::task::spawn_blocking(move || install(model, plugins, startup))

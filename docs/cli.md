@@ -216,7 +216,7 @@ Let cancellation finish. After interruption keep the database, `-wal` and `-shm`
 
 `runvil service install` accepts `--port`, `--search-rps` and `--no-keyring`, registers and starts a login service and prints client config. Use `service status`, `start`, `stop` or `uninstall`. Service commands accept `--json`.
 
-CLI and MCP direct Web searches share pacing per Brave key including retries (default 1 RPS; flags override `RUNVIL_SEARCH_RPS`). Changing root or rate preserves pending waits. Keys resolve from flags, `BRAVE_API_KEY`, then saved credentials. Trusted Plugins receiving the resource can read it. The daemon snapshots credentials and role defaults at startup. Restart it to pick up changes. Live continuation uses current credentials and the recorded deployment and rate unless you override the rate. Change deployment at record zero.
+CLI and MCP direct Web searches share pacing per Brave key including retries. The current search rate applies to new searches during replay too. Flags override `RUNVIL_SEARCH_RPS`, which defaults to 1 request per second. Changing root or rate preserves pending waits. Keys resolve from flags, `BRAVE_API_KEY`, then saved credentials. Trusted Plugins receiving the resource can read it. The daemon snapshots the rate, credentials and role defaults at startup. Restart it to pick up changes.
 
 Choose one `.cursor/mcp.json` configuration:
 

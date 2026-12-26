@@ -204,7 +204,7 @@ fn assert_brave_requests(requests: &mpsc::Receiver<String>, expected: &[(&str, &
 }
 
 #[tokio::test]
-async fn direct_brave_replay_defers_credentials_and_pins_deployment_and_rate() {
+async fn direct_brave_replay_defers_credentials_and_pins_only_the_deployment() {
     let temp = TempDir::new().unwrap();
     let dir = temp.path();
     fs::write(
@@ -277,17 +277,18 @@ async fn direct_brave_replay_defers_credentials_and_pins_deployment_and_rate() {
         .await
         .unwrap()
         .unwrap();
-    let mut rates = Vec::new();
-    for run in journal.runs().await.unwrap() {
+    let runs = journal.runs().await.unwrap();
+    // A rejected live credential snapshot fails before publishing a child run.
+    assert_eq!(runs.len(), 5);
+    for run in runs {
         let manifest = journal.manifest(run.id).await.unwrap().unwrap();
         assert_brave_redacted(&manifest.to_string());
         assert_brave_redacted(run.result.as_deref().unwrap_or_default());
         let agent = &manifest["agent"];
         assert_eq!(agent["routes"]["brave"]["origin"], origin);
-        rates.push(agent["activation"]["search_rps"].as_f64().unwrap());
+        assert!(agent.get("activation").is_none());
+        assert!(!manifest.to_string().contains("search_rps"));
     }
-    // A rejected live credential snapshot fails before publishing a child run.
-    assert_eq!(rates, [5.0, 5.0, 5.0, 8.0, 5.0]);
 }
 
 #[test]

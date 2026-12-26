@@ -425,7 +425,8 @@ async fn record_direct_parent(dir: &Path, cmd: &mut tokio::process::Command, unu
     ))
     .unwrap();
     let agent = &manifest["manifest"]["agent"];
-    assert_eq!(agent["provenance"]["roles"]["fast"], "openai/unused");
+    assert!(agent.get("provenance").is_none());
+    assert!(agent.get("activation").is_none());
     let targets = agent["routes"]["targets"].as_array().unwrap();
     assert_eq!(targets.len(), 2);
     assert_eq!(targets[0]["server"], "openai");
