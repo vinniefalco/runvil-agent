@@ -733,30 +733,42 @@ async fn handle_verify_credential(id: &str, body: &[u8], state: &ServerState) ->
             Err(_) => return json_error(400, "Bad Request", "malformed JSON body"),
         }
     };
-    let resolved = match provider.resolve() {
-        Ok(resolved) => resolved,
-        Err(err) => return json_error(400, "Bad Request", &err.to_string()),
+    let has_base_url = parsed.base_url.is_some();
+    let explicit_value = parsed.value.filter(|v| !v.trim().is_empty());
+    let explicit_url = parsed.base_url.filter(|u| !u.trim().is_empty());
+    let needs_default_url =
+        explicit_url.is_none() && entry.kind != runvil_keys::ProviderKind::Asset;
+    let resolved = if explicit_value.is_none() || needs_default_url {
+        match provider.resolve() {
+            Ok(resolved) => Some(resolved),
+            Err(err) => return json_error(400, "Bad Request", &err.to_string()),
+        }
+    } else {
+        None
     };
-    let candidate = match parsed.value.filter(|v| !v.trim().is_empty()) {
+    let candidate = match explicit_value {
         Some(val) => val,
-        None if entry.kind == runvil_keys::ProviderKind::Asset && parsed.base_url.is_some() => {
+        None if entry.kind == runvil_keys::ProviderKind::Asset && has_base_url => {
             return json_error(
                 400,
                 "Bad Request",
                 "enter a token to test a different Hub URL",
             );
         }
-        None => match resolved.key {
+        None => match resolved.as_ref().and_then(|r| r.key.as_ref()) {
             Some(secret) => secret.expose_secret().to_owned(),
             None => {
                 return json_error(400, "Bad Request", "credential is not configured yet");
             }
         },
     };
-    let base_url = match parsed.base_url {
-        Some(url) if !url.trim().is_empty() => url,
-        Some(_) if entry.kind == runvil_keys::ProviderKind::Asset => entry.base_url.clone(),
-        _ => resolved.base_url.into(),
+    let base_url = match explicit_url {
+        Some(url) => url,
+        None if entry.kind == runvil_keys::ProviderKind::Asset => entry.base_url.clone(),
+        None => match resolved {
+            Some(r) => r.base_url.into(),
+            None => entry.base_url.clone(),
+        },
     };
     match verify_credential(entry, &candidate, &base_url).await {
         Ok(outcome) => json_ok(&outcome),

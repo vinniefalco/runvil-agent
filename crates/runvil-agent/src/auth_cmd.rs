@@ -334,6 +334,28 @@ fn run_add_endpoint(args: &AuthAddEndpointArgs) -> Result<(), (Diagnostic, Error
     Ok(())
 }
 
+fn render_test_rows(rows: &[TestRow], as_json: bool) -> String {
+    if as_json {
+        let json = serde_json::to_string_pretty(rows).unwrap_or_else(|_| String::from("[]"));
+        return format!("{json}\n");
+    }
+    if rows.is_empty() {
+        return String::from("no configured credentials found (run `runvil auth` to add keys)\n");
+    }
+    let mut out = String::new();
+    for row in rows {
+        let tag = if row.outcome.is_valid() { "ok" } else { "FAIL" };
+        let _ = writeln!(
+            out,
+            "[{tag:<4}] {:<16} ({}) - {}",
+            row.display_name,
+            row.key_env,
+            verify_message(&row.outcome)
+        );
+    }
+    out
+}
+
 async fn run_test(args: AuthTestArgs) -> Result<Option<String>, (Diagnostic, ErrorFormat)> {
     let store = CredentialStore::open_default();
     let targets: Vec<Provider> = if let Some(query) = args.provider.as_deref() {
@@ -351,9 +373,25 @@ async fn run_test(args: AuthTestArgs) -> Result<Option<String>, (Diagnostic, Err
     let mut any_invalid = false;
     for provider in &targets {
         let entry = provider.entry();
-        let resolved = provider
-            .resolve()
-            .map_err(|err| (map_auth_error(err), args.error_format))?;
+        let resolved = match provider.resolve() {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                if args.provider.is_some() {
+                    return Err((map_auth_error(err), args.error_format));
+                }
+                any_invalid = true;
+                rows.push(TestRow {
+                    id: entry.id.clone(),
+                    display_name: entry.display_name.clone(),
+                    key_env: entry.key_env.clone(),
+                    source: CredentialSource::Unset,
+                    outcome: VerifyOutcome::Unreachable {
+                        message: err.message,
+                    },
+                });
+                continue;
+            }
+        };
         let Some(secret) = resolved.key else {
             if args.provider.is_some() {
                 return Err((
@@ -390,25 +428,7 @@ async fn run_test(args: AuthTestArgs) -> Result<Option<String>, (Diagnostic, Err
         });
     }
 
-    let rendered = if args.json {
-        let json = serde_json::to_string_pretty(&rows).unwrap_or_else(|_| String::from("[]"));
-        format!("{json}\n")
-    } else if rows.is_empty() {
-        String::from("no configured credentials found (run `runvil auth` to add keys)\n")
-    } else {
-        let mut out = String::new();
-        for row in &rows {
-            let tag = if row.outcome.is_valid() { "ok" } else { "FAIL" };
-            let _ = writeln!(
-                out,
-                "[{tag:<4}] {:<16} ({}) - {}",
-                row.display_name,
-                row.key_env,
-                verify_message(&row.outcome)
-            );
-        }
-        out
-    };
+    let rendered = render_test_rows(&rows, args.json);
 
     if any_invalid && !args.json {
         eprint!("{rendered}");

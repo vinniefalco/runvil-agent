@@ -1049,6 +1049,9 @@ html, body {
     if (p.source === 'memory') {
       return { cls: 'chip chip--ok', led: 'led led--green', label: 'Memory' };
     }
+    if (p.kind === 'model' && p.explicit_url) {
+      return { cls: 'chip chip--ok', led: 'led led--green', label: 'Local URL' };
+    }
     return { cls: 'chip', led: 'led', label: 'Not set' };
   }
 
@@ -1340,7 +1343,7 @@ html, body {
       const dirty = keyDirty || urlDirty || canSaveDefaultLocal;
       saveBtn.disabled = busy || missingHubUrl || !dirty;
       saveBtn.className = 'button ' + (dirty ? 'button-primary' : 'button-save-idle');
-      testBtn.disabled = busy || missingHubUrl || (!keyDirty && (!isConfigured(p) || (hub && urlDirty)));
+      testBtn.disabled = busy || missingHubUrl || (!keyDirty && (p.source === 'unset' || (hub && urlDirty)));
     };
     syncButtons();
 
@@ -1679,7 +1682,7 @@ html, body {
   }
 
   async function verifyAllConfigured() {
-    const targets = state.providers.filter(isConfigured);
+    const targets = state.providers.filter(p => p.source !== 'unset');
     if (targets.length === 0) {
       showToast('No configured credentials to test yet.', 'info');
       return;
