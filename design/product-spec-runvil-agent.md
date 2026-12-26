@@ -39,7 +39,7 @@ Fresh runs take a Runvil `.md` file and optional inline text or JSON from a file
 | Prompt discovery and multi-file includes | `runvil::Host::builder(PromptSet)` | Loads the entry prompt plus every file and directory passed via `--include-dir` so `prompts:` references resolve |
 | Plugin loading and capability reporting | `HostBuilder::with_*`, `PluginReport`, `HostResources` | Loads C-ABI library plugins from `--plugins-dir` or `--plugin` and binds the Brave resource via `provide_web_search` |
 | Offline syntax and compile check (`--check`) | `Host::parse(name)` | Parses the entry prompt and every reachable prompt in its `prompts:` list, returning `runvil_types::Error` with `SourceSpan` before starting a run |
-| Live inference and timers | `InferenceBroker`, `TokioTimer` | `RunSetup` takes endpoint and model identities and roles from the broker. Fresh `--offline` runs use `OfflineInferenceBroker`. |
+| Live inference and timers | `InferenceBroker`, `TokioTimer` | `RunSetup` takes endpoint and model identities and roles from the broker. Fresh `--offline` runs use `OfflineBroker`. |
 | Execution and lifecycle control | `Harness::new`, `RunSetup`, `RunControl`, `RunLimits` | Wires arguments, workspace filesystem root, model override, turn/tool caps, and `SIGINT`/`SIGTERM` cancellation |
 | Structured event and effect tracing | Custom `runvil::harness::RunRecorder` | Streams every effect, tool result, model round, stop note, and final outcome into redacted JSONL |
 
@@ -94,7 +94,7 @@ Table 2 covers the main run options. See the [CLI reference](../docs/cli.md) for
 | `--plugins-dir <DIR>` | Repeatable path | Loads all Runvil C-ABI library plugins found in `<DIR>` |
 | `--plugin <PATH>` | Repeatable path | Loads one specific C-ABI plugin binary (preferred for locked-down Django production allowlists) |
 | `--check` | Boolean flag | Runs offline parse, include resolution, plugin declaration check, and Lua compile check, then exits |
-| `--offline` | Boolean flag | Runs the prompt with `OfflineInferenceBroker` (useful for pure-Lua prompts and unit tests that make zero LLM calls) |
+| `--offline` | Boolean flag | Runs the prompt with `OfflineBroker` (useful for pure-Lua prompts and unit tests that make zero LLM calls) |
 | `--trace [PATH]` | Optional path (default `stderr` when flag set without path) | Records every Engine event, effect, answer, and stop note in redacted JSONL |
 | `--workdir <DIR>` | Optional path | Directory exposed as the run's filesystem sandbox when a prompt uses file tools (defaults to isolated memory filesystem when omitted) |
 | `--model <NAME>` | Optional `endpoint/model` | Overrides `RUNVIL_MODEL` and the saved default |

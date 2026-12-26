@@ -10,7 +10,7 @@ use std::time::Duration;
 use harness_client::TokioTimer;
 use runvil::{Harness, Host};
 use runvil_journal::{Journal, Launch};
-use runvil_types::OfflineInferenceBroker;
+use runvil_types::OfflineBroker;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -836,7 +836,7 @@ fn park_unfinished_run(journal: &Path, ok_prompt: &Path) {
                 "---\nname: park\ndescription: Park\nrunvil: 0\n---\n\n## Wait\n\n```lua\nreturn tasks.receive()\n```\n",
             ))
         });
-        let setup = session.setup(Arc::new(OfflineInferenceBroker), Arc::new(TokioTimer));
+        let setup = session.setup(Arc::new(OfflineBroker), Arc::new(TokioTimer));
         let host = Host::builder(finder).build();
         let parsed_prompt = host.parse("park.md").unwrap();
         let harness = Harness::new(host, parsed_prompt, setup);

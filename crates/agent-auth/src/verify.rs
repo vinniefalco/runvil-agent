@@ -1,11 +1,11 @@
 //! Live HTTP credential verification and parallel `/models` discovery built
-//! on [`runvil_client::DirectClient::fetch_models`].
+//! on [`runvil_client::Client::fetch_models`].
 
 use std::num::NonZeroU64;
 use std::time::Duration;
 
 use reqwest::Client;
-use runvil_client::{BaseUrl, DirectClient, Endpoint};
+use runvil_client::{BaseUrl, Client as ProviderClient, Endpoint};
 use runvil_keys::{ProbeKind, ProviderEntry, ProviderKind, validate_http_base, validate_secret};
 use runvil_types::{Error, ErrorCode, ModelDescriptor, SecretString};
 use serde::Serialize;
@@ -97,7 +97,7 @@ impl ProviderModels {
     }
 }
 
-/// Probes `entry` at the caller's resolved URL using [`DirectClient::fetch_models`],
+/// Probes `entry` at the caller's resolved URL using [`ProviderClient::fetch_models`],
 /// OpenRouter `/auth/key`, Brave Search, or Hugging Face Hub `/api/whoami-v2`.
 ///
 /// # Errors
@@ -125,10 +125,9 @@ fn direct_probe(
     entry: &ProviderEntry,
     base: BaseUrl,
     key: Option<SecretString>,
-) -> Result<DirectClient, Error> {
+) -> Result<ProviderClient, Error> {
     let endpoint = Endpoint::new(&entry.id, entry.model_provider()?, base, key)?;
-    Ok(DirectClient::from_endpoint(endpoint, "probe")?
-        .with_request_limits(VERIFY_TIMEOUT, MAX_MODELS_BYTES))
+    Ok(ProviderClient::new(endpoint)?.with_request_limits(VERIFY_TIMEOUT, MAX_MODELS_BYTES))
 }
 
 /// Queries `/models` in parallel across configured model providers, optionally

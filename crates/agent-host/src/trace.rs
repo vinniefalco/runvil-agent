@@ -507,7 +507,7 @@ mod tests {
 
     use runvil::harness::FindTextPrompt;
     use runvil::{Harness, Host, RunSetup};
-    use runvil_types::{ErrorCode, OfflineInferenceBroker};
+    use runvil_types::{ErrorCode, OfflineBroker};
     use tempfile::TempDir;
 
     use super::*;
@@ -541,7 +541,7 @@ mod tests {
         let prompt = host.parse("demo.md").unwrap();
         let setup = RunSetup::new(
             Arc::clone(&recorder) as Arc<dyn RunRecorder>,
-            Arc::new(OfflineInferenceBroker),
+            Arc::new(OfflineBroker),
             Arc::new(TokioTimer),
         );
         let report = Harness::new(host, prompt, setup).run().await.unwrap();
@@ -587,7 +587,7 @@ mod tests {
 
         let setup1 = RunSetup::new(
             Arc::clone(&noop) as Arc<dyn RunRecorder>,
-            Arc::new(OfflineInferenceBroker),
+            Arc::new(OfflineBroker),
             Arc::new(TokioTimer),
         );
         let r1 = Harness::new(Arc::clone(&host), Arc::clone(&prompt), setup1)
@@ -596,7 +596,7 @@ mod tests {
             .unwrap();
         let setup2 = RunSetup::new(
             noop as Arc<dyn RunRecorder>,
-            Arc::new(OfflineInferenceBroker),
+            Arc::new(OfflineBroker),
             Arc::new(TokioTimer),
         );
         let r2 = Harness::new(host, prompt, setup2).run().await.unwrap();

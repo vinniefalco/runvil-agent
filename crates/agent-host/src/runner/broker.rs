@@ -12,7 +12,7 @@ use harness_client::{DEFAULT_BRAVE_BASE_URL, RateLimit, WebSearchResource};
 use runvil_client::{Broker, BrokerConfig, BrokerPool, Endpoint};
 use runvil_journal::JournalError;
 use runvil_types::{
-    Error, ErrorCode, ErrorFact, InferenceBroker, ModelId, ModelRole, OfflineInferenceBroker,
+    Error, ErrorCode, ErrorFact, InferenceBroker, ModelId, ModelRole, OfflineBroker,
     SecretString, with_fact,
 };
 
@@ -128,7 +128,7 @@ const MODEL_MAX_RESPONSE_BYTES: NonZeroU64 = {
 /// Model routing, role bindings, and web-search configuration supplied by the caller.
 #[derive(Clone, Default, PartialEq)]
 pub struct ModelOptions {
-    /// Run with [`OfflineInferenceBroker`] (zero model calls).
+    /// Run with [`OfflineBroker`] (zero model calls).
     pub offline: bool,
     /// Explicit `--model` override (`<endpoint>/<model>`).
     pub model: Option<String>,
@@ -190,7 +190,7 @@ pub(super) fn resolve_broker(
     let cli_roles = parse_role_entries(&options.role_models)?;
     if options.offline {
         return Ok(BrokerResolution {
-            broker: Arc::new(OfflineInferenceBroker),
+            broker: Arc::new(OfflineBroker),
             routes: Routes::Offline,
             web_search: None,
         });
