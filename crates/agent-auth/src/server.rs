@@ -171,6 +171,10 @@ struct CreateCustomRequest {
 #[derive(Serialize)]
 struct SavePayload {
     stored_in: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    settings_stored_in: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key_stored_in: Option<&'static str>,
     status: CredentialStatus,
     verify: Option<VerifyOutcome>,
 }
@@ -578,6 +582,8 @@ async fn handle_create_custom(body: &[u8], state: &ServerState) -> HttpResponse 
     saved_response(
         &provider,
         stored_kind,
+        Some(saved.settings_storage),
+        saved.key_storage,
         key.as_deref(),
         Some(&saved.entry.base_url),
     )
@@ -629,12 +635,14 @@ async fn handle_put_credential(id: &str, body: &[u8], state: &ServerState) -> Ht
     } else {
         None
     };
-    let stored_kind = match trimmed_val {
+    let (stored_kind, key_storage) = match trimmed_val {
         Some(secret) => match provider.set_key(secret) {
-            Ok(kind) => kind,
+            Ok(kind) => (kind, Some(kind)),
             Err(err) => return json_error(400, "Bad Request", &err.to_string()),
         },
-        None if parsed.base_url.is_some() => url_storage.unwrap_or(state.store.storage_kind()),
+        None if parsed.base_url.is_some() => {
+            (url_storage.unwrap_or(state.store.storage_kind()), None)
+        }
         None => return json_error(400, "Bad Request", "provide an API key or Base URL to save"),
     };
     // A URL-only edit never authorizes sending a retained Hub token.
@@ -649,12 +657,22 @@ async fn handle_put_credential(id: &str, body: &[u8], state: &ServerState) -> Ht
             None
         };
     let key = trimmed_val.or(stored.as_deref()).filter(|_| parsed.verify);
-    saved_response(&provider, stored_kind, key, parsed.base_url.as_deref()).await
+    saved_response(
+        &provider,
+        stored_kind,
+        url_storage,
+        key_storage,
+        key,
+        parsed.base_url.as_deref(),
+    )
+    .await
 }
 
 async fn saved_response(
     provider: &Provider,
     stored_kind: StorageKind,
+    settings_storage: Option<StorageKind>,
+    key_storage: Option<StorageKind>,
     key_for_probe: Option<&str>,
     submitted_url: Option<&str>,
 ) -> HttpResponse {
@@ -680,6 +698,8 @@ async fn saved_response(
     };
     json_ok(&SavePayload {
         stored_in: stored_kind.label(),
+        settings_stored_in: settings_storage.map(StorageKind::label),
+        key_stored_in: key_storage.map(StorageKind::label),
         status,
         verify,
     })
@@ -764,7 +784,9 @@ async fn handle_verify_credential(id: &str, body: &[u8], state: &ServerState) ->
     };
     let base_url = match explicit_url {
         Some(url) => url,
-        None if entry.kind == runvil_keys::ProviderKind::Asset => entry.base_url.clone(),
+        None if has_base_url && entry.kind == runvil_keys::ProviderKind::Asset => {
+            entry.base_url.clone()
+        }
         None => match resolved {
             Some(r) => r.base_url.into(),
             None => entry.base_url.clone(),
@@ -1098,13 +1120,48 @@ mod tests {
         let response = saved_response(
             &provider,
             saved.settings_storage,
+            Some(saved.settings_storage),
+            saved.key_storage,
             Some("test-only"),
             Some(&base),
         )
         .await;
         let result: Value = serde_json::from_slice(&response.body).unwrap();
         assert_eq!(result["verify"]["status"], "valid");
+        assert_eq!(result["settings_stored_in"], saved.settings_storage.label());
+        assert!(result.get("key_stored_in").is_none());
         probe.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn saved_response_reports_split_settings_and_key_storage_locations() {
+        use super::StorageKind;
+
+        let store = CredentialStore::in_memory();
+        store.set("openai", "test-key").unwrap();
+        let provider = store.provider("openai").unwrap();
+        let split = saved_response(
+            &provider,
+            StorageKind::WindowsCredentialManager,
+            Some(StorageKind::EncryptedVault),
+            Some(StorageKind::WindowsCredentialManager),
+            None,
+            None,
+        )
+        .await;
+        let body: Value = serde_json::from_slice(&split.body).unwrap();
+        assert_eq!(
+            body["stored_in"],
+            StorageKind::WindowsCredentialManager.label()
+        );
+        assert_eq!(
+            body["settings_stored_in"],
+            StorageKind::EncryptedVault.label()
+        );
+        assert_eq!(
+            body["key_stored_in"],
+            StorageKind::WindowsCredentialManager.label()
+        );
     }
 
     #[tokio::test]

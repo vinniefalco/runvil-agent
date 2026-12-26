@@ -1590,6 +1590,13 @@ html, body {
     root.appendChild(catSec);
   }
 
+  function formatSaveLocations(res) {
+    const s = res.settings_stored_in;
+    const k = res.key_stored_in;
+    if (s && k && s !== k) return `settings in ${s}, key in ${k}`;
+    return k || s || res.stored_in;
+  }
+
   async function saveKey(id) {
     const raw = (state.drafts[id] || '').trim();
     const provider = state.providers.find(p => p.id === id);
@@ -1624,7 +1631,7 @@ html, body {
       await refreshStatus();
       const ok = !res.verify || res.verify.status === 'valid' || res.verify.status === 'valid_rate_limited';
       showToast(
-        ok ? `Saved ${res.status.display_name} to ${res.stored_in}.` : `Saved ${res.status.display_name}, though verification failed.`,
+        ok ? `Saved ${res.status.display_name} to ${formatSaveLocations(res)}.` : `Saved ${res.status.display_name}, though verification failed.`,
         ok ? 'success' : 'error'
       );
     } catch (err) {
@@ -1781,7 +1788,7 @@ html, body {
       }
       closeCustomModal();
       await refreshStatus({ focus: res.status.id });
-      showToast(`Created custom endpoint '${res.status.id}' (--model ${res.status.id}/<model>).`, 'success');
+      showToast(`Created custom endpoint '${res.status.id}' (${formatSaveLocations(res)}, --model ${res.status.id}/<model>).`, 'success');
     } catch (err) {
       showToast(err.message, 'error');
     }

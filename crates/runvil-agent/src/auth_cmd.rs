@@ -242,19 +242,21 @@ async fn run_set(mut args: AuthSetArgs) -> Result<(), (Diagnostic, ErrorFormat)>
         }
     }
 
-    if let Some(custom_url) = args.url.as_deref() {
+    let settings_storage = if let Some(custom_url) = args.url.as_deref() {
         provider
             .set_base_url(Some(custom_url))
-            .map_err(|err| (map_auth_error(err), args.error_format))?;
-    }
-    let backend = provider
+            .map_err(|err| (map_auth_error(err), args.error_format))?
+    } else {
+        None
+    };
+    let key_storage = provider
         .set_key(&raw)
         .map_err(|err| (map_auth_error(err), args.error_format))?;
     eprintln!(
         "saved: {} ({}) stored in {}",
         entry.display_name,
         entry.key_env,
-        backend.label()
+        format_storage_locations(settings_storage, Some(key_storage))
     );
     Ok(())
 }
@@ -325,13 +327,27 @@ fn run_add_endpoint(args: &AuthAddEndpointArgs) -> Result<(), (Diagnostic, Error
         )
         .map_err(|err| (map_auth_error(err), args.error_format))?;
     eprintln!(
-        "saved: custom endpoint `{}` -> {} (settings in {}, use `--model {}/<model>`)",
+        "saved: custom endpoint `{}` -> {} ({}, use `--model {}/<model>`)",
         saved.entry.id,
         saved.entry.base_url,
-        saved.settings_storage.label(),
+        format_storage_locations(Some(saved.settings_storage), saved.key_storage),
         saved.entry.id
     );
     Ok(())
+}
+
+fn format_storage_locations(
+    settings_storage: Option<agent_auth::StorageKind>,
+    key_storage: Option<agent_auth::StorageKind>,
+) -> String {
+    match (settings_storage, key_storage) {
+        (Some(settings), Some(key)) if settings != key => {
+            format!("settings in {}, key in {}", settings.label(), key.label())
+        }
+        (Some(settings), Some(_) | None) => settings.label().to_owned(),
+        (None, Some(key)) => key.label().to_owned(),
+        (None, None) => String::from("unchanged"),
+    }
 }
 
 fn render_test_rows(rows: &[TestRow], as_json: bool) -> String {
