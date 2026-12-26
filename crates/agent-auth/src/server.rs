@@ -757,7 +757,7 @@ async fn handle_verify_credential(id: &str, body: &[u8], state: &ServerState) ->
     let explicit_value = parsed.value.filter(|v| !v.trim().is_empty());
     let explicit_url = parsed.base_url.filter(|u| !u.trim().is_empty());
     let needs_default_url =
-        explicit_url.is_none() && entry.kind != runvil_keys::ProviderKind::Asset;
+        explicit_url.is_none() && !(has_base_url && entry.kind == runvil_keys::ProviderKind::Asset);
     let resolved = if explicit_value.is_none() || needs_default_url {
         match provider.resolve() {
             Ok(resolved) => Some(resolved),
@@ -1162,6 +1162,47 @@ mod tests {
             body["key_stored_in"],
             StorageKind::WindowsCredentialManager.label()
         );
+    }
+
+    #[tokio::test]
+    async fn verify_explicit_hub_token_without_base_url_uses_configured_mirror() {
+        use super::{Arc, Mutex, ServerState, watch};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mirror = format!("http://{}/hub", listener.local_addr().unwrap());
+        let probe = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = super::read_http_request(&mut stream)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(request.target, "/hub/api/whoami-v2");
+            assert_eq!(request.headers["authorization"], "Bearer hf_explicit_only");
+            let response = super::json_ok(&serde_json::json!({"name": "ok"}));
+            super::write_http_response(&mut stream, &response)
+                .await
+                .unwrap();
+        });
+
+        let store = CredentialStore::in_memory();
+        store.set_base_url("huggingface", Some(&mirror)).unwrap();
+        let (shutdown_tx, _) = watch::channel(false);
+        let state = ServerState {
+            store,
+            port: 0,
+            session_token: String::from("tok"),
+            focus: None,
+            oauth_authorize_override: None,
+            oauth_token_override: None,
+            pkce: Arc::new(Mutex::new(None)),
+            shutdown_tx,
+        };
+        let body = serde_json::to_vec(&serde_json::json!({"value": "hf_explicit_only"})).unwrap();
+        let response = super::handle_verify_credential("huggingface", &body, &state).await;
+        assert_eq!(response.status, 200);
+        let payload: Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(payload["status"], "valid");
+        probe.await.unwrap();
     }
 
     #[tokio::test]
